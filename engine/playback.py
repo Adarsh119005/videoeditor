@@ -3,7 +3,8 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QWidget, QStackedLayout
 from core.editing import locate, duration
-
+from widgets.video_surface import VideoSurface
+from core.keyframes import evaluate_group
 
 # Clip khatam hone se itne ms pehle next clip standby player me preload hoga
 PRELOAD_MS = 1000
@@ -16,12 +17,12 @@ class Slot:
     """Ek player + uska video widget + audio output."""
 
     def __init__(self, parent):
-        self.widget = QVideoWidget()
+        self.widget = VideoSurface()
         self.player = QMediaPlayer(parent)
         self.audio = QAudioOutput(parent)
 
         self.player.setAudioOutput(self.audio)
-        self.player.setVideoOutput(self.widget)
+        self.player.setVideoOutput(self.widget.video)
         self.audio.setVolume(0.7)
 
         self.path = None            # abhi kaunsi file loaded hai
@@ -96,6 +97,15 @@ class Playback(QObject):
         self.generation = 0
         self.seek_id = 0
         self.preload_for = None
+        self.animation_timer = QTimer(self)
+
+        self.animation_timer.setInterval(33)
+
+        self.animation_timer.timeout.connect(
+            self.update_animation
+        )
+
+        self.animation_timer.start()
 
         for slot in (self.a, self.b):
             slot.player.positionChanged.connect(
@@ -113,6 +123,51 @@ class Playback(QObject):
 
     # ---------------- HELPERS ----------------
 
+    def update_animation(self):
+
+        if not self.want_play:
+            return
+
+        if self.waiting or self.switching:
+            return
+
+        if self.index is None:
+            return
+
+        clips = self.project["clips"]
+
+        if not 0 <= self.index < len(clips):
+            return
+
+        clip = clips[self.index]
+
+        if not clip.get("keyframes"):
+            return
+
+        local_time = max(
+            0,
+            min(
+                self.active.player.position() - clip["in"],
+                clip["out"] - clip["in"]
+            )
+        )
+
+        video_settings = evaluate_group(
+            clip,
+            "video",
+            local_time
+        )
+
+        adjustments = evaluate_group(
+            clip,
+            "adjustments",
+            local_time
+        )
+
+        self.active.widget.apply_settings(
+            video_settings,
+            adjustments
+        )
     @property
     def player(self):
         """Purane code ke liye: hamesha active player."""
@@ -129,11 +184,55 @@ class Playback(QObject):
             for x in self.project["clips"][:index]
         )
 
+
+    def apply_clip_settings(self):
+  
+      clips = self.project["clips"]
+  
+      if self.index is None:
+          return
+  
+      if not 0 <= self.index < len(clips):
+          return
+  
+      clip = clips[self.index]
+  
+      local_time = max(
+          0,
+          self.t - self.clip_start(self.index)
+      )
+  
+      video_settings = evaluate_group(
+          clip,
+          "video",
+          local_time
+      )
+  
+      adjustments = evaluate_group(
+          clip,
+          "adjustments",
+          local_time
+      )
+  
+      slot = (
+          self.standby
+          if self.waiting
+          else self.active
+      )
+  
+      slot.widget.apply_settings(
+          video_settings,
+          adjustments
+      )
     def swap_slots(self):
-        """active <-> standby badlo aur visible widget switch karo."""
         old = self.active
-        self.active, self.standby = self.standby, self.active
-        self.stack.setCurrentWidget(self.active.widget)
+        self.active, self.standby = (
+            self.standby, self.active
+        )
+        self.apply_clip_settings()
+        self.stack.setCurrentWidget(
+            self.active.widget
+        )
         old.player.pause()
 
     def finish_swap(self, slot, seek_id):
@@ -272,6 +371,7 @@ class Playback(QObject):
         self.switching = False
 
         self.changed.emit(self.t)
+        self.apply_clip_settings()
 
     # ---------------- PRELOAD ----------------
 

@@ -1,0 +1,186 @@
+from uuid import uuid4
+
+
+TRACK_COLORS = {
+    "text": "#72402B",
+    "overlay": "#4E3D69",
+    "video": "#554626",
+    "audio": "#234B39"
+}
+
+
+def ensure_tracks(project):
+
+    tracks = project.get("tracks")
+
+    if not isinstance(tracks, list):
+        tracks = []
+
+    # Preserve existing text and overlay layers
+    layers = [
+        track for track in tracks
+        if track.get("type") in ("text", "overlay")
+        and track.get("items")
+    ]
+
+    # Restore main video track
+    video = next(
+        (
+            track for track in tracks
+            if track.get("type") == "video"
+        ),
+        {
+            "id": "video",
+            "name": "VIDEO",
+            "type": "video"
+        }
+    )
+
+    # Restore audio tracks
+    audio = [
+        track for track in tracks
+        if track.get("type") == "audio"
+    ]
+
+    if not audio:
+
+        audio = [{
+            "id": "audio_1",
+            "name": "AUDIO",
+            "type": "audio",
+            "items": []
+        }]
+
+    # Maintain correct layer order
+    tracks[:] = layers + [video] + audio
+
+    project["tracks"] = tracks
+
+    return tracks
+
+def add_track(project, kind):
+
+    if kind not in ("text", "overlay", "audio"):
+        raise ValueError("Invalid track type")
+
+    tracks = ensure_tracks(project)
+
+    number = sum(
+        t["type"] == kind
+        for t in tracks
+    ) + 1
+
+    track = {
+        "id": uuid4().hex,
+        "name": f"{kind.upper()} {number}",
+        "type": kind,
+        "items": []
+    }
+
+    if kind == "audio":
+        tracks.append(track)
+    else:
+        tracks.insert(0, track)
+
+    return track
+
+
+def get_track(project, track_id):
+
+    for track in ensure_tracks(project):
+
+        if track["id"] == track_id:
+            return track
+
+    return None
+
+
+def find_free_track(project, kind, start, length):
+
+    end = start + length
+
+    for track in ensure_tracks(project):
+
+        if track["type"] != kind:
+            continue
+
+        occupied = any(
+            start < item["start"] + item["duration"]
+            and end > item["start"]
+            for item in track.get("items", [])
+        )
+
+        if not occupied:
+            return track
+
+    return add_track(project, kind)
+
+
+def add_item(project, kind, start, length, **data):
+
+    start = max(0, int(start))
+    length = max(100, int(length))
+
+    track = add_track(project, kind)
+
+    item = {
+        **data,
+        "id": uuid4().hex,
+        "type": kind,
+        "start": start,
+        "duration": length,
+        "track": track["id"]
+    }
+
+    track["items"].append(item)
+
+    return item
+
+
+def get_item(project, item_id):
+
+    for track in ensure_tracks(project):
+
+        for item in track.get("items", []):
+
+            if item["id"] == item_id:
+                return item
+
+    return None
+
+
+def delete_item(project, item_id):
+
+    tracks = ensure_tracks(project)
+
+    for track in tracks:
+
+        if "items" not in track:
+            continue
+
+        track["items"][:] = [
+            item for item in track["items"]
+            if item["id"] != item_id
+        ]
+
+    ensure_tracks(project)
+
+
+def active_items(project, time, kind=None):
+
+    result = []
+
+    for track in ensure_tracks(project):
+
+        if kind and track["type"] != kind:
+            continue
+
+        for item in track.get("items", []):
+
+            if (
+                item["start"] <= time
+                < item["start"] + item["duration"]
+            ):
+                result.append(item)
+
+    return result

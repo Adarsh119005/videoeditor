@@ -15,11 +15,12 @@ class ImageOverlay:
 
         self.items = {}
         self.cache = {}
+        self.visual = {}
 
-    def update(self, project, time):
+    def update(self, project, time, active=None, order=None):
 
         overlays = [
-            item for item in active_overlays(project, time)
+            item for item in (active_overlays(project, time) if active is None else active)
             if item.get("media_type") == "image"
         ]
 
@@ -35,16 +36,14 @@ class ImageOverlay:
                 self.scene.removeItem(
                     self.items.pop(item_id)
                 )
+                self.visual.pop(item_id, None)
 
         width = self.surface.viewport().width()
         height = self.surface.viewport().height()
 
-        tracks = ensure_tracks(project)
-
-        order = {
-            track["id"]: len(tracks) - index
-            for index, track in enumerate(tracks)
-        }
+        if order is None:
+            tracks = ensure_tracks(project)
+            order = {track["id"]: len(tracks)-index for index, track in enumerate(tracks)}
 
         for item in overlays:
 
@@ -77,6 +76,12 @@ class ImageOverlay:
                 self.items[item_id] = graphics
 
             graphics = self.items[item_id]
+            state = (width, height, path, tuple(sorted(style.items())), order.get(item.get("track"),0))
+            if self.visual.get(item_id) == state:
+                continue
+            self.visual[item_id] = state
+            if graphics.pixmap().cacheKey() != pixmap.cacheKey():
+                graphics.setPixmap(pixmap)
 
             bounds = graphics.boundingRect()
 

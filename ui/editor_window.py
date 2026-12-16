@@ -1,3 +1,11 @@
+from PySide6.QtWidgets import QMenu
+from engine.layer_audio import LayerAudio
+from core.tracks import add_item
+from copy import deepcopy
+from uuid import uuid4
+from PySide6.QtGui import QShortcut, QKeySequence
+from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QTextEdit, QPlainTextEdit
+from core.tracks import ensure_tracks, find_free_track, text_edit_bounds
 import json
 from pathlib import Path
 from PySide6.QtCore import Qt,Signal,QTimer,QUrl,QSize,QMimeData
@@ -5,6 +13,7 @@ from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QSpli
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtGui import QDrag
 from widgets.icons import get_icon
+from PySide6.QtWidgets import QScrollArea
 from theme import ACCENT
 from config import AUTOSAVE_INTERVAL
 from core.editing import duration,locate,append_clip,split
@@ -44,7 +53,14 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtGui import QPainter
+from widgets.caption_panel import CaptionPanel
+from widgets.caption_renderer import CaptionRenderer
 
+from engine.transcription_worker import (
+    TranscriptionWorker
+)
+
+from core.captions import create_captions
 
 class MediaList(QListWidget):
     def startDrag(self, actions):
@@ -85,22 +101,37 @@ class EditorWindow(QMainWindow):
         self.project.setdefault("fps", 30)
         self.name=QLineEdit(project['name']);self.name.editingFinished.connect(self.rename);bar.addWidget(self.name);bar.addStretch()
         self.saved=QLabel('Saved');bar.addWidget(self.saved)
+        self.export_button = QPushButton("↑  Export")
+        self.export_button.setMinimumSize(100, 34)
+        self.export_button.setStyleSheet("QPushButton {background:#EBC451;color:#171717;font-weight:bold;border-radius:6px;padding:6px 14px;} QPushButton:hover {background:#FFDA70;}")
+        self.export_button.clicked.connect(self.open_export)
+        bar.addWidget(self.export_button)
         self.engine=Playback(project,self)
+        self.layer_audio = LayerAudio(self.engine)
         self.text_overlays = [
             TextOverlay(self.engine.a.widget),
             TextOverlay(self.engine.b.widget)
         ]
+        self.caption_renderers = [
+            CaptionRenderer(self.engine.a.widget),
+            CaptionRenderer(self.engine.b.widget)
+        ]
+
+        self.caption_worker = None
+        self.caption_options = {}
         self.image_overlays = [
             ImageOverlay(self.engine.a.widget),
             ImageOverlay(self.engine.b.widget)
         ]
+        self._last_overlay_sample = None
         self.text_timer = QTimer(self)
 
         self.text_timer.setInterval(33)
 
         self.text_timer.timeout.connect(
-            self.update_text_preview
+            self.preview_tick
         )
+        self.engine.activeChanged.connect(self.update_text_preview)
 
         self.text_timer.start()
         self.probe=QMediaPlayer(self);self.probe.mediaStatusChanged.connect(self.probe_status);self.probe.errorOccurred.connect(self.probe_error);self.queue=[];self.current=None
@@ -108,6 +139,8 @@ class EditorWindow(QMainWindow):
         media=QWidget();media.setObjectName("editorPanel");ml=QVBoxLayout(media);ml.addWidget(QLabel('MEDIA'))
         imp=QPushButton('＋ Import Media');imp.clicked.connect(self.import_media);ml.addWidget(imp)
         self.library=MediaList();self.library.setDragEnabled(True);ml.addWidget(self.library,1)
+        self.library.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.library.customContextMenuRequested.connect(self.media_menu)
         add=QPushButton('Add to timeline');add.clicked.connect(self.add_clip);ml.addWidget(add);self.library.itemDoubleClicked.connect(lambda _:self.add_clip());
         self.left_tabs = QTabWidget()
 
@@ -118,6 +151,31 @@ class EditorWindow(QMainWindow):
         self.left_tabs.addTab(
             self.text_panel,
             "Text"
+        )
+        self.caption_panel = CaptionPanel()
+        caption_scroll = QScrollArea()
+
+        caption_scroll.setWidgetResizable(True)
+
+        caption_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        caption_scroll.setWidget(
+            self.caption_panel
+        )
+
+        self.left_tabs.addTab(
+            caption_scroll,
+            "Captions"
+        )
+
+        self.caption_panel.generateRequested.connect(
+            self.generate_captions
+        )
+
+        self.caption_panel.cancelRequested.connect(
+            self.cancel_captions
         )
 
         self.text_panel.styleSelected.connect(
@@ -140,7 +198,7 @@ class EditorWindow(QMainWindow):
         )
         controls=QHBoxLayout();pl.addLayout(controls)
         self.time=QLabel('00:00');controls.addWidget(self.time);controls.addStretch()
-        self.play=self.icon_button('play','Play / Pause',self.engine.toggle);self.play.setShortcut('Space');controls.addWidget(self.play);controls.addStretch()
+        self.play=self.icon_button('play','Play / Pause',self.engine.toggle);controls.addWidget(self.play);controls.addStretch()
         self.engine.playbackStateChanged.connect(self.update_play_icon)
         vol=QSlider(Qt.Horizontal);vol.setRange(0,100);vol.setValue(70);vol.setFixedWidth(80);vol.valueChanged.connect(lambda v:self.engine.audio.setVolume(v/100));controls.addWidget(vol)
                 # Preview quality
@@ -155,6 +213,7 @@ class EditorWindow(QMainWindow):
         ])
 
         self.quality_combo.setFixedWidth(80)
+        self.quality_combo.setToolTip("Low/Medium prioritise smooth filtered preview. High/Full retain more preview detail. Export quality is unchanged.")
 
         self.quality_combo.setCurrentText(
             self.project.get("preview_quality", "Medium")
@@ -275,7 +334,7 @@ class EditorWindow(QMainWindow):
         tools=QHBoxLayout();bl.addLayout(tools)
         for icon,label,fn in [('split','Split',self.split_clip),('trim_left','Trim left',lambda:self.trim(True)),('trim_right','Trim right',lambda:self.trim(False)),('delete','Delete clip',self.delete_clip)]:
             button=self.icon_button(icon,label,fn);tools.addWidget(button)
-            if icon=='split':button.setShortcut('Ctrl+B')
+
         self.prev_key = QPushButton("◀◆")
         self.prev_key.setToolTip("Previous keyframe")
         self.prev_key.clicked.connect(
@@ -323,7 +382,7 @@ class EditorWindow(QMainWindow):
 
         tools.addWidget(self.overlay_button)
         tools.addStretch();tools.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Horizontal);zoom.setRange(10,300);zoom.setValue(60);zoom.setFixedWidth(120);tools.addWidget(zoom)
-        self.timeline=Timeline(project);bl.addWidget(self.timeline,1);zoom.valueChanged.connect(self.timeline.set_zoom)
+        self.timeline=Timeline(project);self.timeline.canvas.setContextMenuPolicy(Qt.CustomContextMenu);self.timeline.canvas.customContextMenuRequested.connect(self.timeline_menu);bl.addWidget(self.timeline,1);zoom.valueChanged.connect(self.timeline.set_zoom)
         self.timeline.selected.connect(
             self.select_video
         )
@@ -339,6 +398,8 @@ class EditorWindow(QMainWindow):
             self.drop_overlay
         )
         self.timeline.seekRequested.connect(lambda t:self.engine.seek(t,False));self.timeline.editRequested.connect(self.timeline_edit);self.timeline.mediaDropped.connect(self.drop_media)
+        self.zoom_slider = zoom
+        self.setup_edit_shortcuts()
         self.engine.changed.connect(self.on_time);self.engine.error.connect(lambda s:self.saved.setText('Playback: '+s))
         self.refresh_library();self.engine.seek(int(project.get('playhead',0)*1000),False)
         self.timer=QTimer(self);self.timer.setInterval(AUTOSAVE_INTERVAL);self.timer.timeout.connect(self.save);self.timer.start()
@@ -653,7 +714,7 @@ class EditorWindow(QMainWindow):
 
         if item["type"] == "text":
 
-            self.text_inspector.select_text(item)
+            self.text_inspector.select_text(item, [i for i in self.selected_objects() if i.get("type") == "text"])
 
             self.right_stack.setCurrentWidget(
                 self.text_inspector
@@ -693,8 +754,20 @@ class EditorWindow(QMainWindow):
         length = item["duration"]
 
         is_video = (
-            item.get("media_type") == "video"
+            item.get("media_type") in ("video", "audio")
         )
+
+        if item.get("type") == "text":
+            left, right = text_edit_bounds(self.project, item)
+            start, length = item["start"], item["duration"]
+            minimum = min(100, length)
+            if mode == "layer_move":
+                delta = max(left-start, min(delta, right-start-length))
+            elif mode == "layer_left":
+                delta = max(left-start, min(delta, length-minimum))
+            elif mode == "layer_right":
+                delta = max(minimum-length, min(delta, right-start-length))
+            self.checkpoint()
 
         if mode == "layer_move":
 
@@ -707,7 +780,7 @@ class EditorWindow(QMainWindow):
 
             shift = max(
                 -start,
-                min(delta, length - 100)
+                min(delta, length - min(100, length))
             )
 
             if is_video:
@@ -721,13 +794,18 @@ class EditorWindow(QMainWindow):
 
                 item["source_in"] = source_in + shift
 
+            if item.get("auto_caption"):
+                for word in item.get("words", []):
+                    word["start"] -= shift
+                    word["end"] -= shift
+
             item["start"] = start + shift
             item["duration"] = length - shift
 
         elif mode == "layer_right":
 
             new_length = max(
-                100,
+                min(100, length),
                 length + delta
             )
 
@@ -813,7 +891,7 @@ class EditorWindow(QMainWindow):
 
         if item["type"] == "text":
 
-            self.text_inspector.select_text(item)
+            self.text_inspector.select_text(item, [i for i in self.selected_objects() if i.get("type") == "text"])
 
             self.right_stack.setCurrentWidget(
                 self.text_inspector
@@ -835,23 +913,36 @@ class EditorWindow(QMainWindow):
 
         self.update_text_preview()
 
+    def preview_tick(self):
+        surface = self.engine.active.widget
+        t = self.engine.preview_time()
+        sample = (self.engine.active is self.engine.a, t,
+                  surface.viewport().width(), surface.viewport().height())
+        if sample != self._last_overlay_sample:
+            self.update_text_preview()
+
     def update_text_preview(self):
-
-        t = self.engine.t
-
-        for overlay in self.text_overlays:
-
-            overlay.update(
-                self.project,
-                t
-            )
-
-        for overlay in self.image_overlays:
-
-            overlay.update(
-                self.project,
-                t
-            )
+        # Use the visual clock (smooth between player position notifications).
+        # Read the already-normalized timeline once; never sort/mutate tracks
+        # several times per video frame.
+        t = self.engine.preview_time()
+        i = 0 if self.engine.active is self.engine.a else 1
+        surface = self.engine.active.widget
+        self._last_overlay_sample = (i == 0, t, surface.viewport().width(),
+                                     surface.viewport().height())
+        tracks = self.project.get("tracks", [])
+        order = {track["id"]: len(tracks)-index for index, track in enumerate(tracks)}
+        texts, overlays = [], []
+        for track in tracks:
+            kind = track.get("type")
+            if kind not in ("text", "overlay"):
+                continue
+            active = texts if kind == "text" else overlays
+            active.extend(item for item in track.get("items", [])
+                          if item["start"] <= t < item["start"] + item["duration"])
+        self.text_overlays[i].update(self.project, t, active=texts, order=order)
+        self.image_overlays[i].update(self.project, t, active=overlays, order=order)
+        self.caption_renderers[i].update(self.project, t, active=texts)
 
     def change_aspect_ratio(self, ratio):
 
@@ -878,6 +969,7 @@ class EditorWindow(QMainWindow):
         for slot in (self.engine.a, self.engine.b):
 
             surface = slot.widget
+            surface.set_preview_quality(quality)
 
             surface.setRenderHint(
                 QPainter.RenderHint.SmoothPixmapTransform,
@@ -907,18 +999,296 @@ class EditorWindow(QMainWindow):
         else:
 
             self.showFullScreen()
+
+
+    def generate_captions(self, options):
+
+        if self.caption_worker is not None:
+            return
+
+        canvas = self.timeline.canvas
+        selected = set(canvas.selected_ids)
+        if not selected and canvas.selection:
+            selected.add(canvas.selection)
+
+        entries = [e for e in canvas.entries() if e[0]["id"] in selected]
+        if len(entries) != 1:
+            QMessageBox.warning(self, "Auto Captions", "Select exactly one video or audio clip on the timeline.")
+            return
+
+        clip, start, end, _, entry_key = entries[0]
+        path = clip.get("path")
+        kind = clip.get("media_type", clip.get("type", "video"))
+        if (not path or kind not in ("video", "audio", "overlay")
+                or Path(path).suffix.lower() in self.IMAGE_EXT or end <= start):
+            QMessageBox.warning(self, "Auto Captions", "Select a video or audio clip containing speech.")
+            return
+
+        source_in = clip.get("in", 0) if isinstance(entry_key, int) else clip.get("source_in", 0)
+        sources = [{"path": path, "in": int(source_in),
+                    "out": int(source_in + end - start), "start": int(start)}]
+        self.caption_source_id = clip["id"]
+        self.engine.pause()
+
+        self.caption_options = options
+
+        self.caption_panel.set_running(True)
+
+        self.caption_panel.set_progress(0)
+
+        self.caption_panel.set_status(
+            "Preparing transcription..."
+        )
+
+        self.caption_worker = TranscriptionWorker(
+            sources=sources,
+
+            language=options["language"],
+
+            model_size=options["model"],
+
+            parent=self
+        )
+
+        self.caption_worker.progress.connect(
+            self.caption_panel.set_progress
+        )
+
+        self.caption_worker.status.connect(
+            self.caption_panel.set_status
+        )
+
+        self.caption_worker.completed.connect(
+            self.captions_completed
+        )
+
+        self.caption_worker.failed.connect(
+            self.captions_failed
+        )
+
+        self.caption_worker.cancelled.connect(
+            self.captions_cancelled
+        )
+
+        self.caption_worker.finished.connect(
+            self.caption_worker_finished
+        )
+
+        # Prevent timeline edits during recognition
+
+        self.timeline.setEnabled(False)
+
+        self.caption_worker.start()
+
+
+    def captions_completed(self, words):
+
+        if not words:
+
+            self.caption_panel.set_progress(100)
+
+            self.caption_panel.set_status(
+                "No speech detected."
+            )
+
+            return
+
+        try:
+
+            self.checkpoint()
+            items = create_captions(
+                self.project,
+
+                words,
+
+                maximum=self.caption_options[
+                    "maximum"
+                ],
+
+                template=self.caption_options[
+                    "template"
+                ],
+                source_id=self.caption_source_id
+            )
+
+            self.timeline.refresh()
+
+            if items:
+
+                first = items[0]
+
+                self.timeline.canvas.select_ids([first["id"]])
+
+                self.engine.seek(
+                    first["start"],
+                    False
+                )
+
+                self.select_layer(
+                    first["id"]
+                )
+
+                self.timeline.ensureVisible(
+                    int(self.timeline.canvas.x(
+                        first["start"]
+                    )),
+                    0,
+                    20,
+                    10
+                )
+
+            self.update_text_preview()
+
+            self.save()
+
+            self.caption_panel.set_progress(100)
+
+            self.caption_panel.set_status(
+                f"Completed! "
+                f"{len(items)} captions generated."
+            )
+
+        except Exception as error:
+
+            self.captions_failed(str(error))
+
+
+    def captions_failed(self, message):
+
+        self.caption_panel.set_progress(0)
+
+        self.caption_panel.set_status(
+            "Transcription failed."
+        )
+
+        QMessageBox.warning(
+            self,
+            "Caption Error",
+            message
+        )
+
+
+    def cancel_captions(self):
+
+        if self.caption_worker:
+
+            self.caption_worker.cancel()
+
+
+    def captions_cancelled(self):
+
+        self.caption_panel.set_progress(0)
+
+        self.caption_panel.set_status(
+            "Transcription cancelled."
+        )
+
+
+    def caption_worker_finished(self):
+
+        worker = self.caption_worker
+
+        self.caption_worker = None
+
+        if worker:
+
+            worker.deleteLater()
+
+        self.caption_panel.set_running(False)
+
+        self.timeline.setEnabled(True)
+
+
     def drop_media(self,i,t):
         if not 0<=i<len(self.project['media']):return
         self.engine.pause();index=self.insertion_index(t);append_clip(self.project,self.project['media'][i]);c=self.project['clips'].pop();self.project['clips'].insert(index,c);self.timeline.canvas.selection=c['id'];self.edited(sum(x['out']-x['in'] for x in self.project['clips'][:index]))
-    def timeline_edit(self,change):
-        mode,i,delta,t=change;clips=self.project['clips']
-        if not 0<=i<len(clips):return
-        self.engine.pause();c=clips[i];start=sum(x['out']-x['in'] for x in clips[:i])
-        if mode=='move':
-            target=self.insertion_index(t);clips.pop(i);target-=int(target>i);clips.insert(target,c);start=sum(x['out']-x['in'] for x in clips[:target])
-        elif mode=='left':c['in']=max(0,min(c['out']-100,c['in']+delta))
-        elif mode=='right':
-            limit=next((m['duration'] for m in self.project['media'] if m['path']==c['path']),c['out']);c['out']=max(c['in']+100,min(limit,c['out']+delta))
+    def timeline_edit(self, change):
+
+        mode, i, delta, t = change
+        clips = self.project["clips"]
+
+        if not 0 <= i < len(clips):
+            return
+
+        self.engine.pause()
+
+        c = clips[i]
+
+        start = sum(
+            x["out"] - x["in"]
+            for x in clips[:i]
+        )
+
+        media = next(
+            (
+                m for m in self.project["media"]
+                if m["path"] == c["path"]
+            ),
+            {}
+        )
+
+        is_image = (
+            media.get("type") == "image"
+            or Path(c["path"]).suffix.lower()
+            in self.IMAGE_EXT
+        )
+
+        self.checkpoint()
+
+        if mode == "move":
+
+            target = self.insertion_index(t)
+
+            clips.pop(i)
+
+            target -= int(target > i)
+
+            clips.insert(target, c)
+
+            start = sum(
+                x["out"] - x["in"]
+                for x in clips[:target]
+            )
+
+        elif mode == "left":
+
+            if is_image:
+
+                length = c["out"] - c["in"]
+
+                c["in"] = 0
+                c["out"] = max(100, length - delta)
+
+            else:
+
+                c["in"] = max(
+                    0,
+                    min(c["out"] - 100, c["in"] + delta)
+                )
+
+        elif mode == "right":
+
+            if is_image:
+
+                # Images have no source duration limit
+
+                c["out"] = max(
+                    c["in"] + 100,
+                    c["out"] + delta
+                )
+
+            else:
+
+                limit = media.get(
+                    "duration",
+                    c["out"]
+                )
+
+                c["out"] = max(
+                    c["in"] + 100,
+                    min(limit, c["out"] + delta)
+                )
+
         self.edited(start)
     def import_media(self):
 
@@ -1020,6 +1390,48 @@ class EditorWindow(QMainWindow):
         QTimer.singleShot(0, self.next_probe)
     def probe_error(self,error,message):
         if self.current:self.current=None;self.saved.setText('Import failed: '+message);QTimer.singleShot(0,self.next_probe)
+    def media_menu(self, pos):
+        row = self.library.indexAt(pos).row()
+        if row < 0: return
+        menu = QMenu(self)
+        remove = menu.addAction("Delete Media")
+        if menu.exec(self.library.mapToGlobal(pos)) == remove:
+            self.remove_media(row)
+
+    def remove_media(self, row):
+        if self.caption_worker is not None or not 0 <= row < len(self.project['media']): return
+        path = self.project['media'][row]['path']
+        if QMessageBox.question(self, "Delete media", "Remove this media and all timeline clips using it? Original file stays on disk.") != QMessageBox.StandardButton.Yes: return
+        self.engine.pause(); self.checkpoint()
+        self.project['media'][:] = [m for m in self.project['media'] if m['path'] != path]
+        self.project['clips'][:] = [c for c in self.project['clips'] if c['path'] != path]
+        for track in self.project.get('tracks', []):
+            if 'items' in track: track['items'][:] = [i for i in track['items'] if i.get('path') != path]
+        ensure_tracks(self.project)
+        self.finish_bulk_edit()
+
+    def timeline_menu(self, pos):
+        canvas = self.timeline.canvas
+        hit = next((e for e in canvas.entries() if isinstance(e[4], int) and canvas.track_y(e[3]) <= pos.y() < canvas.track_y(e[3])+46 and canvas.x(e[1]) <= pos.x() < canvas.x(e[2])), None)
+        if not hit: return
+        menu = QMenu(self)
+        extract = menu.addAction("Extract Audio")
+        if menu.exec(canvas.mapToGlobal(pos)) == extract:
+            clip, start, end, _, _ = hit
+            if self.caption_worker is not None: return
+            if clip.get('audio_extracted'): return
+            from engine.export_video import probe
+            import shutil
+            try:
+                if not any(s['codec_type']=='audio' for s in probe(clip['path'], shutil.which('ffprobe') or 'ffprobe')):
+                    raise ValueError('No audio stream found.')
+            except Exception as error:
+                QMessageBox.warning(self, 'Extract Audio', str(error)); return
+            self.engine.pause(); self.checkpoint()
+            add_item(self.project, 'audio', start, end-start, path=clip['path'], name='Audio - '+clip['name'], media_type='audio', source_in=clip['in'])
+            clip['audio_extracted'] = True
+            self.finish_bulk_edit()
+
     def refresh_library(self):
         self.library.clear();self.library.addItems([m['name'] for m in self.project['media']])
     def add_clip(self):
@@ -1047,83 +1459,178 @@ class EditorWindow(QMainWindow):
         i,c,start=hit;cut=c['in']+t-start
         if min(cut-c['in'],c['out']-cut)<100:return
         c['in' if left else 'out']=cut;self.edited(start if left else t)
-    def delete_clip(self):
+    def selected_objects(self):
+        return [e[0] for e in self.timeline.canvas.entries() if e[0]['id'] in self.timeline.canvas.selected_ids]
 
-        self.engine.pause()
-
-        selected = self.timeline.canvas.selection
-
-        # Delete text or overlay
-        item = get_item(
-            self.project,
-            selected
-        )
-
-        if item:
-
-            delete_item(
-                self.project,
-                selected
-            )
-
-            self.timeline.canvas.selection = ""
-            self.right_stack.setCurrentWidget(
-                self.inspector
-            )
-
-            self.text_inspector.item = None
-            self.inspector.show_project()
-
-            self.timeline.refresh()
-
-            self.save()
-
+    def open_export(self):
+        from widgets.export_dialog import ExportDialog
+        if self.caption_worker is not None:
+            QMessageBox.warning(self, 'Export', 'Wait for caption generation to finish.')
             return
+        self.engine.pause()
+        ExportDialog(self.project, self).exec()
 
-        # Delete main video
-        clips = self.project["clips"]
+    def setup_edit_shortcuts(self):
+        self.clipboard_clips = []
+        self.attribute_clipboard = None
+        self.undo_stack = []
+        self.redo_stack = []
+        self.shortcuts = []
+        canvas = self.timeline.canvas
+        actions = {
+            'Ctrl+A': ('Select all clips', lambda: canvas.select_ids([e[0]['id'] for e in canvas.entries()])),
+            'Ctrl+Shift+A': ('Select all text', self.select_all_text),
+            'Delete': ('Delete selection', self.delete_clip), 'Backspace': ('Delete selection', self.delete_clip),
+            'Ctrl+C': ('Copy', self.copy_clips), 'Ctrl+X': ('Cut', lambda: (self.copy_clips(), self.delete_clip())),
+            'Ctrl+V': ('Paste', self.paste_clips), 'Ctrl+Shift+C': ('Copy attributes', self.copy_attributes),
+            'Ctrl+Shift+V': ('Paste attributes', self.paste_attributes),
+            'Ctrl+Z': ('Undo bulk edit', lambda: self.restore_edit(False)), 'Ctrl+Shift+Z': ('Redo bulk edit', lambda: self.restore_edit(True)),
+            'Ctrl+B': ('Split main video', self.split_clip), 'Ctrl+Shift+B': ('Split all at playhead', self.split_all),
+            'A': ('Select mode', lambda: setattr(canvas,'split_mode',False)), 'B': ('Split mode', lambda: setattr(canvas,'split_mode',True)),
+            '[': ('Select leftward', lambda: canvas.select_ids([e[0]['id'] for e in canvas.entries() if e[1]<self.engine.t])),
+            ']': ('Select rightward', lambda: canvas.select_ids([e[0]['id'] for e in canvas.entries() if e[2]>self.engine.t])),
+            'Ctrl++': ('Zoom in', lambda: self.zoom_slider.setValue(self.zoom_slider.value()+10)),
+            'Ctrl+=': ('Zoom in', lambda: self.zoom_slider.setValue(self.zoom_slider.value()+10)),
+            'Ctrl+-': ('Zoom out', lambda: self.zoom_slider.setValue(self.zoom_slider.value()-10)),
+            'K': ('Pause', self.engine.pause), 'L': ('Play forward', lambda: self.engine.seek(self.engine.t,True)),
+            'Q': ('Trim left', lambda: self.trim(True)), 'W': ('Trim right', lambda: self.trim(False)),
+            'Shift+Alt+K': ('Add keyframe', self.add_current_keyframe), 'Ctrl+I': ('Import media', self.import_media),
+            'Ctrl+F': ('Full screen', self.toggle_fullscreen), 'Esc': ('Exit full screen', lambda: self.showNormal() if self.isFullScreen() else None),
+            'Ctrl+E': ('Export video', self.open_export),
+            'Ctrl+Q': ('Close editor', self.close), 'Space': ('Play / pause', self.engine.toggle),
+        }
+        self.shortcut_actions = actions
+        for key, (_, callback) in actions.items():
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda cb=callback: self.run_edit_shortcut(cb))
+            self.shortcuts.append(shortcut)
+        canvas.splitRequested.connect(self.split_selected_at_playhead)
+        button = QPushButton('Select text')
+        button.clicked.connect(self.select_all_text)
+        self.left_tabs.setCornerWidget(button)
+        self.menuBar().addAction('Shortcuts', self.show_shortcuts)
+        QApplication.instance().focusChanged.connect(self.update_shortcut_focus)
+        self.update_shortcut_focus(None, QApplication.focusWidget())
 
-        i = next(
-            (
-                i for i, c in enumerate(clips)
-                if c["id"] == selected
-            ),
-            None
-        )
+    def update_shortcut_focus(self, old, new):
+        editing = False
+        while new is not None:
+            if isinstance(new, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox)):
+                editing = True
+                break
+            new = new.parentWidget()
+        for shortcut in self.shortcuts:
+            shortcut.setEnabled(not editing)
 
-        if i is None:
+    def run_edit_shortcut(self, callback):
+        if self.caption_worker is None:
+            callback()
 
-            hit = locate(
-                self.project,
-                self.engine.t
-            )
+    def show_shortcuts(self):
+        QMessageBox.information(self, 'Keyboard shortcuts', '\n'.join(f'{key}  —  {label}' for key,(label,_) in self.shortcut_actions.items()))
 
-            if not hit:
-                return
+    def select_all_text(self):
+        canvas = self.timeline.canvas
+        canvas.select_ids([e[0]['id'] for e in canvas.entries() if e[0].get('type')=='text'])
 
-            i = hit[0]
+    def checkpoint(self):
+        self.undo_stack.append(deepcopy(self.project))
+        self.undo_stack[:] = self.undo_stack[-30:]
+        self.redo_stack.clear()
 
-        start = sum(
-            c["out"] - c["in"]
-            for c in clips[:i]
-        )
+    def restore_edit(self, redo):
+        source, target = (self.redo_stack,self.undo_stack) if redo else (self.undo_stack,self.redo_stack)
+        if not source: return
+        target.append(deepcopy(self.project))
+        state = source.pop()
+        self.project.clear(); self.project.update(state)
+        self.finish_bulk_edit()
 
-        clips.pop(i)
+    def finish_bulk_edit(self):
+        self.engine.pause()
+        self.refresh_library()
+        self.timeline.canvas.select_ids(set())
+        self.text_inspector.item = None
+        self.text_inspector.items = []
+        self.engine.index = None
+        self.engine.seek(min(self.engine.t,duration(self.project)),False)
+        self.timeline.refresh()
+        self.update_text_preview()
+        self.save()
 
-        self.timeline.canvas.selection = ""
+    def delete_clip(self):
+        ids = set(self.timeline.canvas.selected_ids)
+        if not ids or self.caption_worker is not None: return
+        self.checkpoint()
+        self.project['clips'][:] = [c for c in self.project['clips'] if c['id'] not in ids]
+        for track in ensure_tracks(self.project):
+            if 'items' in track:
+                track['items'][:] = [i for i in track['items'] if i['id'] not in ids]
+        ensure_tracks(self.project)
+        self.finish_bulk_edit()
 
-        self.inspector.show_project()
+    def copy_clips(self):
+        self.clipboard_clips = [(deepcopy(e[0]),e[1],isinstance(e[4],int)) for e in self.timeline.canvas.entries() if e[0]['id'] in self.timeline.canvas.selected_ids]
 
-        self.edited(start)
+    def paste_clips(self):
+        if not self.clipboard_clips: return
+        self.checkpoint()
+        origin = min(e[1] for e in self.clipboard_clips)
+        at = self.engine.t
+        index = self.insertion_index(at)
+        ids = []
+        for item,start,video in self.clipboard_clips:
+            item = deepcopy(item); item['id'] = uuid4().hex; ids.append(item['id'])
+            if video:
+                self.project['clips'].insert(index,item); index += 1
+            else:
+                item['start'] = at+start-origin
+                track = find_free_track(self.project,item['type'],item['start'],item['duration'])
+                item['track'] = track['id']; track['items'].append(item)
+        self.finish_bulk_edit()
+        self.timeline.canvas.select_ids(ids)
+
+    def copy_attributes(self):
+        items = self.selected_objects()
+        if items:
+            self.attribute_clipboard = (items[0].get('type','video'), {k:deepcopy(items[0][k]) for k in ('style','video','adjustments','audio') if k in items[0]})
+
+    def paste_attributes(self):
+        if not self.attribute_clipboard: return
+        kind, attrs = self.attribute_clipboard
+        items = [i for i in self.selected_objects() if i.get('type','video')==kind]
+        if not items: return
+        self.checkpoint()
+        for item in items: item.update(deepcopy(attrs))
+        self.timeline.canvas.select_ids(self.timeline.canvas.selected_ids,self.timeline.canvas.selection)
+        self.engine.apply_clip_settings(); self.update_text_preview(); self.save()
+
+    def split_selected_at_playhead(self):
+        if any(c["id"] == self.timeline.canvas.selection for c in self.project["clips"]):
+            self.split_clip()
+
+    def split_all(self):
+        t = self.engine.t
+        self.checkpoint()
+        split(self.project,t)
+        for track in ensure_tracks(self.project):
+            for item in list(track.get('items',[])):
+                offset = t-item['start']
+                if item.get('auto_caption') or not 100<=offset<=item['duration']-100: continue
+                right = deepcopy(item); right['id']=uuid4().hex; right['start']=t; right['duration']-=offset
+                if right.get('media_type')=='video': right['source_in']=right.get('source_in',0)+offset
+                item['duration']=offset; track['items'].append(right)
+        self.finish_bulk_edit()
+
     def on_time(self, t):
 
         self.timeline.set_time(t)
 
         s = t // 1000
 
-        self.time.setText(
-            f"{s // 60:02d}:{s % 60:02d}"
-        )
+        label = f"{s // 60:02d}:{s % 60:02d}"
+        if self.time.text() != label:
+            self.time.setText(label)
 
         self.project["playhead"] = t / 1000
 
@@ -1141,13 +1648,13 @@ class EditorWindow(QMainWindow):
                 and local_time in keyframe_times(clip)
             )
 
-            self.add_key.setText(
-                "◆" if exists else "◇"
-            )
-
+            label = "◆" if exists else "◇"
         else:
-
-            self.add_key.setText("◇")
+            label = "◇"
+        if self.add_key.text() != label:
+            self.add_key.setText(label)
+        if not self.engine.want_play:
+            self.update_text_preview()
     def rename(self):
         self.project['name']=self.name.text().strip() or self.project['name'];self.name.setText(self.project['name']);self.setWindowTitle(self.project['name']);self.save()
     def snapshot(self):return json.dumps({k:v for k,v in self.project.items() if k!='updated_at'},sort_keys=True)
@@ -1158,7 +1665,17 @@ class EditorWindow(QMainWindow):
         try:self.manager.save_project(self.project);self._last_saved=current;self.saved.setText('Saved');return True
         except Exception as e:self.saved.setText('Save failed: '+str(e));return False
     def closeEvent(self,event):
+        if (
+            self.caption_worker is not None
+            and self.caption_worker.isRunning()
+        ):
+            self.caption_worker.cancel()
+            self.caption_panel.set_status(
+                "Cancelling transcription..."
+            )
+            event.ignore()
+            return
         self.engine.pause();self.project['name']=self.name.text().strip() or self.project['name']
         if not self.save():event.ignore();QMessageBox.warning(self,'Save failed','Could not save project');return
-        self.text_timer.stop();self.timer.stop();self.current=None;self.queue.clear();self.probe.stop();self.engine.player.stop();event.accept()
+        self.layer_audio.stop();self.text_timer.stop();self.timer.stop();self.current=None;self.queue.clear();self.probe.stop();self.engine.stop();event.accept()
         if not self._closing:self._closing=True;self.returnHome.emit()

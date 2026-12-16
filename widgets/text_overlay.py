@@ -3,7 +3,9 @@ from PySide6.QtGui import (
     QFont, QColor, QPen, QPainterPath
 )
 
-from PySide6.QtWidgets import QGraphicsPathItem
+from PySide6.QtWidgets import QGraphicsItem
+
+from widgets.outlined_item import OutlinedPathItem
 
 from core.text import active_texts
 from core.tracks import ensure_tracks
@@ -18,10 +20,15 @@ class TextOverlay:
 
         self.items = {}
         self.cache = {}
+        self.visual = {}
 
-    def update(self, project, time):
+    def update(self, project, time, active=None, order=None):
 
-        texts = active_texts(project, time)
+        texts = [
+            item
+            for item in (active_texts(project, time) if active is None else active)
+            if not item.get("auto_caption")
+        ]
 
         active_ids = {
             text["id"] for text in texts
@@ -36,16 +43,14 @@ class TextOverlay:
                 )
 
                 self.cache.pop(item_id, None)
+                self.visual.pop(item_id, None)
 
         width = self.surface.viewport().width()
         height = self.surface.viewport().height()
 
-        tracks = ensure_tracks(project)
-
-        order = {
-            track["id"]: len(tracks) - index
-            for index, track in enumerate(tracks)
-        }
+        if order is None:
+            tracks = ensure_tracks(project)
+            order = {track["id"]: len(tracks)-index for index, track in enumerate(tracks)}
 
         for text in texts:
 
@@ -55,7 +60,7 @@ class TextOverlay:
 
             if item_id not in self.items:
 
-                graphics = QGraphicsPathItem()
+                graphics = OutlinedPathItem()
 
                 self.scene.addItem(graphics)
 
@@ -150,6 +155,7 @@ class TextOverlay:
                     )
 
                 self.cache[item_id] = signature
+                self.visual.pop(item_id, None)
 
             bounds = graphics.boundingRect()
 
@@ -246,16 +252,22 @@ class TextOverlay:
                 + offset_y
             )
 
-            graphics.setPos(x, y)
-
-            graphics.setScale(scale)
-
-            graphics.setRotation(
-                style.get("rotation", 0)
+            rotation = style.get("rotation", 0)
+            z = 100 + order.get(text.get("track"), 0)
+            animated = (
+                (animation_in != "None" and progress < 1)
+                or (animation_out != "None" and end_progress < 1)
+                or loop != "None"
             )
-
-            graphics.setOpacity(opacity)
-
-            graphics.setZValue(
-                100 + order.get(text.get("track"), 0)
-            )
+            state = (x, y, scale, rotation, opacity, z, animated)
+            if self.visual.get(item_id) != state:
+                graphics.setPos(x, y)
+                graphics.setScale(scale)
+                graphics.setRotation(rotation)
+                graphics.setOpacity(opacity)
+                graphics.setZValue(z)
+                # Cache only static preview text; export retains vector rendering.
+                if hasattr(self.surface, "set_preview_quality"):
+                    graphics.setCacheMode(QGraphicsItem.CacheMode.NoCache if animated
+                                          else QGraphicsItem.CacheMode.DeviceCoordinateCache)
+                self.visual[item_id] = state

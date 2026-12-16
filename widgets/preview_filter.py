@@ -1,0 +1,263 @@
+"""Low-latency, bounded CPU preview colour processing (not the export renderer)."""
+from threading import Condition, Thread
+from time import monotonic
+
+import numpy as np
+from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtGui import QImage, QTransform
+
+# Long edge, short edge, maximum filtered preview frame rate.
+QUALITY = {
+    "Low": (320, 180, 30),
+    "Medium": (480, 270, 30),
+    "High": (720, 405, 30),
+    "Full": (1280, 720, 60),
+}
+
+class FrameReadError(RuntimeError):
+    pass
+
+
+class MappedFrame:
+    """Fallback for decoders that require conversion on the Qt GUI thread."""
+    def __init__(self, frame):
+        self._image = frame.toImage()
+        if self._image.isNull():
+            raise FrameReadError("Decoder did not provide readable pixels")
+        self._rotation = frame.rotation() if hasattr(frame, "rotation") else 0
+        self._mirrored = frame.mirrored() if hasattr(frame, "mirrored") else False
+
+    def toImage(self):
+        return self._image
+
+    def rotation(self):
+        return self._rotation
+
+    def mirrored(self):
+        return self._mirrored
+
+
+class ColourProcessor:
+    """All controls operate on the small preview image, never the GUI thread."""
+    def __init__(self):
+        self.vignette = None
+        self.rng = np.random.default_rng()
+        self._lut_key = None
+        self._lut = None
+
+    @staticmethod
+    def luminance(rgb):
+        return (rgb[..., 0:1] * 0.2126 + rgb[..., 1:2] * 0.7152
+                + rgb[..., 2:3] * 0.0722)
+
+    @staticmethod
+    def blur(rgb):
+        padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        return (padded[1:-1, 1:-1] * 4 + padded[:-2, 1:-1]
+                + padded[2:, 1:-1] + padded[1:-1, :-2]
+                + padded[1:-1, 2:]) * 0.125
+
+    def big_blur(self, rgb, k=8):
+        h, w = rgb.shape[:2]
+        k = min(k, h, w)
+        h2, w2 = h // k * k, w // k * k
+        small = rgb[:h2, :w2].reshape(h2 // k, k, w2 // k, k, 3).mean(axis=(1,3))
+        small = self.blur(self.blur(small))
+        big = np.repeat(np.repeat(small, k, 0), k, 1)
+        return np.pad(big, ((0, h-h2), (0, w-w2), (0,0)), mode="edge")
+
+    def process(self, rgba, settings):
+        def g(key):
+            return max(-1., min(1., float(settings.get(key, 0))/100.))
+        temp, tint, exp, contrast = (g(k) for k in ("temperature", "tint", "exposure", "contrast"))
+        highlights, brilliance, sat = (g(k) for k in ("highlights", "brilliance", "saturation"))
+        sharpen, clarity, fade = (g(k) for k in ("sharpen", "clarity", "fade"))
+        particles, vignette = g("particles"), g("vignette")
+
+        # Fuse channel offsets, exposure and contrast into a three-channel LUT.
+        # This avoids repeated full-frame arithmetic for common adjustments.
+        key = (temp, tint, exp, contrast)
+        if self._lut_key != key:
+            v = np.arange(256, dtype=np.float32)[:, None] / 255.
+            v = v + np.asarray([temp*.12+tint*.05, -tint*.10, -temp*.12+tint*.05], dtype=np.float32)
+            v *= 2. ** exp
+            v = (v - .5) * (1. + contrast * (1. if contrast > 0 else .8)) + .5
+            self._lut = np.clip(v, 0., 1.)
+            self._lut_key = key
+        rgb = np.empty(rgba.shape[:2]+(3,), dtype=np.float32)
+        for channel in range(3):
+            rgb[..., channel] = self._lut[rgba[..., channel], channel]
+
+        if highlights:
+            lum = self.luminance(rgb)
+            rgb += (lum * lum) * highlights * .25
+        if brilliance:
+            lum = self.luminance(rgb)
+            rgb += (1.-lum)**2 * brilliance * .20
+        if sat:
+            gray = self.luminance(rgb)
+            rgb -= gray
+            rgb *= 1.+sat
+            rgb += gray
+        np.clip(rgb, 0., 1., out=rgb)
+        if sharpen:
+            rgb += (rgb - self.blur(rgb)) * sharpen * 1.5
+        if clarity:
+            rgb += (rgb - self.big_blur(rgb)) * clarity * .8
+        if fade:
+            rgb *= 1.-fade*.35
+            rgb += fade*.20
+        if vignette:
+            h, w = rgb.shape[:2]
+            if self.vignette is None or self.vignette.shape != (h,w,1):
+                x = np.linspace(-1., 1., w, dtype=np.float32)[None,:]
+                y = np.linspace(-1., 1., h, dtype=np.float32)[:,None]
+                self.vignette = np.clip((x*x+y*y-.15)/1.85, 0., 1.)[...,None]
+            rgb *= 1. - vignette*.65*self.vignette
+        if particles:
+            # Shared luminance grain keeps memory and CPU costs small.
+            grain = self.rng.random(rgb.shape[:2]+(1,), dtype=np.float32)-.5
+            rgb += grain * abs(particles)*.16
+        np.clip(rgb, 0., 1., out=rgb)
+        rgb *= 255.
+        np.rint(rgb, out=rgb)
+        rgba[..., :3] = rgb.astype(np.uint8)
+
+    def image(self, frame, settings, quality, factor):
+        try:
+            image = frame.toImage()
+            if image.isNull():
+                raise RuntimeError("Decoder did not provide a readable video frame")
+        except Exception as error:
+            raise FrameReadError(str(error)) from error
+        # toImage returns pixel data before presentation rotation/mirroring.
+        angle = frame.rotation() if hasattr(frame, "rotation") else 0
+        rotation = getattr(angle, "value", angle)
+        if rotation:
+            image = image.transformed(QTransform().rotate(rotation))
+        if hasattr(frame, "mirrored") and frame.mirrored():
+            image = image.mirrored(True, False)
+
+        long_edge, short_edge, _ = QUALITY[quality]
+        long_edge = max(240, int(long_edge * factor))
+        short_edge = max(135, int(short_edge * factor))
+        if image.width() < image.height():
+            long_edge, short_edge = short_edge, long_edge
+        if image.width() > long_edge or image.height() > short_edge:
+            image = image.scaled(long_edge, short_edge,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation if quality == "Full"
+                else Qt.TransformationMode.FastTransformation)
+        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        # Detach if conversion returned a shared image of the original frame.
+        h, w = image.height(), image.width()
+        bits = image.bits()  # writable bits also detach a shared QImage
+        if hasattr(bits, "setsize"):  # compatibility with Qt5 test bindings
+            bits.setsize(image.sizeInBytes())
+        data = np.frombuffer(bits, np.uint8, count=image.sizeInBytes())
+        rgba = data.reshape(h, image.bytesPerLine())[:, :w*4].reshape(h,w,4)
+        self.process(rgba, settings)
+        return image
+
+
+class PreviewFilter(QObject):
+    """One in-flight frame plus one replaceable pending frame; never queue a backlog."""
+    available = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._condition = Condition()
+        self._pending = None
+        self._closed = False
+        self._thread = None
+        self._result = None
+        self._notification_pending = False
+
+    def submit(self, frame, settings, quality, generation):
+        with self._condition:
+            if self._closed:
+                return
+            self._pending = (frame, dict(settings), quality, generation)
+            if self._thread is None:
+                self._thread = Thread(target=self._run, name="preview-colour", daemon=True)
+                self._thread.start()
+            self._condition.notify()
+
+    def discard_pending(self):
+        with self._condition:
+            self._pending = None
+            self._result = None
+
+    def take_result(self):
+        with self._condition:
+            result = self._result
+            self._result = None
+            self._notification_pending = False
+            return result
+
+    def _publish(self, generation, image, error=None):
+        with self._condition:
+            if self._closed:
+                return
+            self._result = (generation, image, error)
+            notify = not self._notification_pending
+            self._notification_pending = True
+        if notify:
+            try:
+                self.available.emit()
+            except RuntimeError:
+                pass
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._pending = None
+            self._result = None
+            self._condition.notify_all()
+        # A worker may be completing a frame. Signals are guarded below, and
+        # the bounded wait prevents a slow decoder from freezing window close.
+        if self._thread is not None:
+            self._thread.join(timeout=.25)
+
+    def _run(self):
+        processor = ColourProcessor()
+        factor = 1.
+        last_quality = None
+        last_finished = 0.
+        while True:
+            with self._condition:
+                while self._pending is None and not self._closed:
+                    self._condition.wait()
+                if self._closed:
+                    return
+                # Throttle to the preview FPS budget without holding the GUI.
+                quality = self._pending[2]
+                wait = 1./QUALITY[quality][2] - (monotonic()-last_finished)
+                if wait > 0:
+                    self._condition.wait(timeout=wait)
+                    continue
+                frame, settings, quality, generation = self._pending
+                self._pending = None
+            if quality != last_quality:
+                factor = 1.
+                last_quality = quality
+            started = monotonic()
+            try:
+                image = processor.image(frame, settings, quality, factor)
+                elapsed = monotonic()-started
+                # Adaptive resolution only for speed-oriented quality modes.
+                # Full deliberately prioritizes detail.
+                if quality != "Full":
+                    if elapsed > .035:
+                        factor = max(.55, factor*.85)
+                    elif elapsed < .014:
+                        factor = min(1., factor+.035)
+                self._publish(generation, image)
+            except FrameReadError as error:
+                self._publish(generation, None, "Frame read: " + str(error))
+            except Exception as error:
+                self._publish(generation, None, str(error))
+            # Release decoder buffers as soon as conversion ends.
+            del frame
+            # Cap start-to-start cadence, not processing time plus a whole interval.
+            last_finished = started

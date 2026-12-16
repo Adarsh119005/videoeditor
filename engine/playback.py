@@ -1,3 +1,4 @@
+from time import monotonic
 from PySide6.QtCore import QObject, Signal, QUrl, QTimer
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -5,6 +6,7 @@ from PySide6.QtWidgets import QWidget, QStackedLayout
 from core.editing import locate, duration
 from widgets.video_surface import VideoSurface
 from core.keyframes import evaluate_group
+from engine.proxy import proxies
 
 # Clip khatam hone se itne ms pehle next clip standby player me preload hoga
 PRELOAD_MS = 1000
@@ -24,6 +26,8 @@ class Slot:
         self.player.setAudioOutput(self.audio)
         self.player.setVideoOutput(self.widget.video)
         self.audio.setVolume(0.7)
+        # Only the active player may emit sound.
+        self.audio.setMuted(True)
 
         self.path = None            # abhi kaunsi file loaded hai
         self.ready = False          # media loaded + position set
@@ -31,12 +35,17 @@ class Slot:
         self.swap_on_ready = False  # ready hote hi active bana do
 
     def load(self, path, target):
+        self.widget.invalidate_frames(expect_new=True)
+        self.audio.setMuted(True)
         self.path = path
         self.ready = False
         self.pending = target
-        self.player.setSource(QUrl.fromLocalFile(path))
+        # Preview plays a light proxy when one exists; export always uses the original.
+        self.player.setSource(QUrl.fromLocalFile(proxies().lookup(path)))
 
     def clear(self):
+        self.widget.invalidate_frames(expect_new=True)
+        self.audio.setMuted(True)
         self.path = None
         self.ready = False
         self.pending = None
@@ -62,6 +71,7 @@ class Playback(QObject):
     changed = Signal(int)
     error = Signal(str)
     playbackStateChanged = Signal(object)
+    activeChanged = Signal()
 
     def __init__(self, project, parent=None):
         super().__init__(parent)
@@ -73,6 +83,7 @@ class Playback(QObject):
         self.b = Slot(self)
         self.active = self.a
         self.standby = self.b
+        self.standby.widget.set_preview_active(False)
 
         self.audio = Volume((self.a, self.b))
 
@@ -88,6 +99,7 @@ class Playback(QObject):
         self.stack.setCurrentWidget(self.a.widget)
 
         self.t = 0
+        self._preview_anchor = monotonic()
         self.index = None
         self.want_play = False
 
@@ -96,6 +108,8 @@ class Playback(QObject):
         self.waiting = False        # naya clip ready hone ka intezaar
         self.generation = 0
         self.seek_id = 0
+        # Separate user seeks from automatic, continuous clip transitions.
+        self.audio_seek_serial = 0
         self.preload_for = None
         self.animation_timer = QTimer(self)
 
@@ -107,6 +121,11 @@ class Playback(QObject):
 
         self.animation_timer.start()
 
+        # Build smooth preview proxies for heavy clips in the background.
+        proxies().ready.connect(self._proxy_ready)
+        for clip in project.get("clips", []):
+            proxies().lookup(clip["path"])
+
         for slot in (self.a, self.b):
             slot.player.positionChanged.connect(
                 lambda pos, s=slot: self.position(s, pos)
@@ -117,9 +136,26 @@ class Playback(QObject):
             slot.player.playbackStateChanged.connect(
                 lambda st, s=slot: self.state_changed(s, st)
             )
+            slot.widget.filterError.connect(self.error.emit)
             slot.player.errorOccurred.connect(
                 lambda e, msg: self.error.emit(msg)
             )
+
+    # ---------------- PROXIES ----------------
+
+    def _proxy_ready(self, path):
+        """A light preview copy finished: switch to it (only while paused)."""
+        if self.want_play or self.index is None:
+            return          # next clip load / reopen will pick it up
+        used = False
+        for slot in (self.a, self.b):
+            if slot.path == path:
+                slot.path = None
+                slot.ready = False
+                used = True
+        if used:
+            self.seek(self.t)
+            self.error.emit("Preview optimized - playback is now smooth")
 
     # ---------------- HELPERS ----------------
 
@@ -141,13 +177,14 @@ class Playback(QObject):
 
         clip = clips[self.index]
 
-        if not clip.get("keyframes"):
+        if not any(frames for group in clip.get("keyframes", {}).values()
+                   for frames in group.values()):
             return
 
         local_time = max(
             0,
             min(
-                self.active.player.position() - clip["in"],
+                self.preview_time() - self.clip_start(self.index),
                 clip["out"] - clip["in"]
             )
         )
@@ -168,6 +205,29 @@ class Playback(QObject):
             video_settings,
             adjustments
         )
+    def preview_time(self):
+        """Smooth overlay/keyframe clock between coarse QMediaPlayer signals.
+
+        Audio transport continues using actual player positions, not this
+        visual-only interpolation. Stop estimating on seek, pause or stall.
+        """
+        if (not self.want_play or self.waiting or self.switching
+                or self.advance_pending or self.index is None
+                or self.active.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+                or self.active.player.mediaStatus() in (
+                    QMediaPlayer.MediaStatus.StalledMedia,
+                    QMediaPlayer.MediaStatus.LoadingMedia,
+                    QMediaPlayer.MediaStatus.EndOfMedia,
+                    QMediaPlayer.MediaStatus.InvalidMedia)):
+            return int(self.t)
+        clips = self.project.get("clips", [])
+        if not 0 <= self.index < len(clips):
+            return int(self.t)
+        clip = clips[self.index]
+        end = self.clip_start(self.index) + clip["out"] - clip["in"]
+        delta = max(0, min(220, int((monotonic()-self._preview_anchor)*1000)))
+        return min(end, int(self.t) + delta)
+
     @property
     def player(self):
         """Purane code ke liye: hamesha active player."""
@@ -220,6 +280,11 @@ class Playback(QObject):
           else self.active
       )
   
+      slot.audio.setMuted(
+          slot is not self.active
+          or bool(clip.get("audio_extracted"))
+          or bool(clip.get("muted"))
+      )
       slot.widget.apply_settings(
           video_settings,
           adjustments
@@ -229,11 +294,17 @@ class Playback(QObject):
         self.active, self.standby = (
             self.standby, self.active
         )
+        # Stop the old audio before allowing the new active slot to play.
+        old.audio.setMuted(True)
+        old.player.pause()
+        old.widget.set_preview_active(False)
         self.apply_clip_settings()
+        self.active.widget.set_preview_active(True)
         self.stack.setCurrentWidget(
             self.active.widget
         )
-        old.player.pause()
+        self._preview_anchor = monotonic()
+        self.activeChanged.emit()
 
     def finish_swap(self, slot, seek_id):
         if seek_id != self.seek_id or not slot.swap_on_ready:
@@ -250,12 +321,19 @@ class Playback(QObject):
             self.active.player.pause()
 
     def stop(self):
-        self.a.player.stop()
-        self.b.player.stop()
+        self.want_play = False
+        self.animation_timer.stop()
+        for slot in (self.a, self.b):
+            slot.player.stop()
+            slot.widget.shutdown()
 
     # ---------------- SEEK ----------------
 
     def seek(self, t, play=None, continuous=False):
+
+        previous_index = self.index
+        if not continuous:
+            self.audio_seek_serial += 1
 
         self.generation += 1
         self.seek_id += 1
@@ -272,6 +350,7 @@ class Playback(QObject):
         total = duration(self.project)
 
         self.t = max(0, min(int(t), total))
+        self._preview_anchor = monotonic()
 
         if self.t >= total:
             self.want_play = False
@@ -306,16 +385,32 @@ class Playback(QObject):
         if act.path == path:
             # Same file (split clips) -> setSource nahi, flash nahi
 
+            act.audio.setMuted(
+                bool(c.get("audio_extracted")) or bool(c.get("muted"))
+            )
             if act.pending is not None:
                 act.pending = target
 
             else:
-                # Split clips ke beech faltu seek se bacho.
-                # Manual seek accurate rehta hai.
-                if (
-                    not continuous
-                    or abs(act.player.position() - target) > 80
-                ):
+                # A contiguous split is still the same source stream. Do not
+                # rewind an already-playing stream when positionChanged arrives
+                # late: that flushes the native audio buffer and repeats sound.
+                pos = act.player.position()
+                clips = self.project["clips"]
+                seamless = (
+                    continuous
+                    and previous_index is not None
+                    and previous_index + 1 == i
+                    and clips[previous_index]["path"] == path
+                    and clips[previous_index]["out"] == c["in"]
+                    and target <= pos < c["out"]
+                    and act.player.playbackState() ==
+                        QMediaPlayer.PlaybackState.PlayingState
+                )
+                if seamless:
+                    self.t = start + pos - c["in"]
+                elif pos != target:
+                    act.widget.invalidate_frames(expect_new=True)
                     act.player.setPosition(target)
 
                 if self.want_play:
@@ -330,6 +425,7 @@ class Playback(QObject):
             # Playback ke dauran: preloaded standby -> turant swap
 
             if abs(sb.player.position() - target) > 80:
+                sb.widget.invalidate_frames(expect_new=True)
                 sb.player.setPosition(target)
 
             self.swap_slots()
@@ -351,7 +447,9 @@ class Playback(QObject):
 
             if sb.path == path and sb.ready:
                 sb.pending = None
-                sb.player.setPosition(target)
+                if sb.player.position() != target:
+                    sb.widget.invalidate_frames(expect_new=True)
+                    sb.player.setPosition(target)
                 sb.player.pause()
 
                 sid = self.seek_id
@@ -395,11 +493,14 @@ class Playback(QObject):
             return
 
         sb = self.standby
+        sb.audio.setMuted(True)
         target = int(c["in"])
 
         if sb.path == c["path"] and sb.ready:
             sb.pending = None
-            sb.player.setPosition(target)
+            if sb.player.position() != target:
+                sb.widget.invalidate_frames(expect_new=True)
+                sb.player.setPosition(target)
             sb.player.pause()
         else:
             sb.load(c["path"], target)
@@ -423,7 +524,9 @@ class Playback(QObject):
             slot.ready = True
 
             self.switching = True
-            slot.player.setPosition(target)
+            if slot.player.position() != target:
+                slot.widget.invalidate_frames(expect_new=True)
+                slot.player.setPosition(target)
 
             if slot.swap_on_ready:
                 slot.player.pause()
@@ -551,6 +654,7 @@ class Playback(QObject):
             )
         )
 
+        self._preview_anchor = monotonic()
         self.changed.emit(int(self.t))
 
     # ---------------- PLAY / PAUSE ----------------

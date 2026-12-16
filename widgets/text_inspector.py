@@ -18,6 +18,7 @@ class TextInspector(QWidget):
         super().__init__(parent)
 
         self.item = None
+        self.items = []
         self.loading = False
         self.rows = {}
         self.checks = {}
@@ -52,6 +53,11 @@ class TextInspector(QWidget):
         )
 
         self.basic_layout.addWidget(self.content)
+        self.caption_animation = QComboBox()
+        self.caption_animation.addItems(["highlight", "pop", "karaoke", "none"])
+        self.caption_animation.currentTextChanged.connect(lambda v: self.set_style("caption_animation", v))
+        self.basic_layout.addWidget(QLabel("Caption animation"))
+        self.basic_layout.addWidget(self.caption_animation)
 
         self.basic_layout.addWidget(
             QLabel("Font")
@@ -224,13 +230,15 @@ class TextInspector(QWidget):
 
         self.rows[key] = (slider, spin, default)
 
-    def select_text(self, item):
+    def select_text(self, item, items=None):
 
         from PySide6.QtGui import QFont
 
         self.loading = True
 
         self.item = item
+        self.items = items or [item]
+        self.content.setReadOnly(len(self.items)>1)
 
         style = item.setdefault("style", {})
 
@@ -265,6 +273,8 @@ class TextInspector(QWidget):
             style.get("animation_duration", 500)
         )
 
+        self.caption_animation.setCurrentText(style.get("caption_animation", "highlight"))
+        self.caption_animation.setVisible(any(i.get("auto_caption") for i in self.items))
         self.update_colors()
 
         self.loading = False
@@ -278,6 +288,8 @@ class TextInspector(QWidget):
 
         self.item["text"] = text
         self.item["name"] = text
+        if self.item.get("auto_caption"):
+            self.item["words"] = [{"text": text, "start": 0, "end": self.item["duration"]}]
 
         self.changed.emit()
 
@@ -286,7 +298,8 @@ class TextInspector(QWidget):
         if self.loading or self.item is None:
             return
 
-        self.item.setdefault("style", {})[key] = value
+        for item in self.items:
+            item.setdefault("style", {})[key] = value
 
         self.changed.emit()
 

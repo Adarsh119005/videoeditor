@@ -5,6 +5,9 @@ from PySide6.QtGui import QFontDatabase
 from core.text import DEFAULT_TEXT_STYLE
 
 
+LOADED_FONTS = []
+
+
 def import_font(path):
 
     font_id = QFontDatabase.addApplicationFont(
@@ -13,6 +16,9 @@ def import_font(path):
 
     if font_id == -1:
         raise ValueError("Could not load font")
+
+    if str(path) not in LOADED_FONTS:
+        LOADED_FONTS.append(str(path))
 
     families = QFontDatabase.applicationFontFamilies(
         font_id

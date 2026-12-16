@@ -1,4 +1,5 @@
 import uuid
+from copy import deepcopy
 
 def duration(project):
     return sum(c['out']-c['in'] for c in project['clips'])
@@ -21,7 +22,7 @@ def split(project,t):
     i,c,start=hit
     cut=c['in']+t-start
     if min(cut-c['in'],c['out']-cut)<100:return False
-    right=dict(c,id=uuid.uuid4().hex,**{'in':cut})
+    right=dict(deepcopy(c),id=uuid.uuid4().hex,**{'in':cut})
     c['out']=cut
     project['clips'].insert(i+1,right)
     return True

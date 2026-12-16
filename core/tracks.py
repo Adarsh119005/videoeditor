@@ -9,6 +9,27 @@ TRACK_COLORS = {
 }
 
 
+def normalize_text_track(track):
+    # Keep existing text and word data; shorten overlapping display intervals.
+    items = track.get("items", [])
+    items.sort(key=lambda item: item["start"])
+    for i in range(1, len(items)):
+        previous, current = items[i-1], items[i]
+        if current["start"] <= previous["start"]:
+            current["start"] = previous["start"] + 1
+        previous["duration"] = min(previous["duration"], current["start"] - previous["start"])
+
+
+def text_edit_bounds(project, item):
+    start = item["start"]
+    end = start + item["duration"]
+    track = get_track(project, item["track"])
+    others = [x for x in (track or {}).get("items", []) if x["id"] != item["id"]]
+    left = max((x["start"] + x["duration"] for x in others if x["start"] < start), default=0)
+    right = min((x["start"] for x in others if x["start"] >= end), default=float("inf"))
+    return left, right
+
+
 def ensure_tracks(project):
 
     tracks = project.get("tracks")
@@ -50,6 +71,10 @@ def ensure_tracks(project):
             "type": "audio",
             "items": []
         }]
+
+    for track in layers:
+        if track["type"] == "text":
+            normalize_text_track(track)
 
     # Maintain correct layer order
     tracks[:] = layers + [video] + audio
@@ -101,7 +126,7 @@ def find_free_track(project, kind, start, length):
 
     for track in ensure_tracks(project):
 
-        if track["type"] != kind:
+        if track["type"] != kind or track.get("auto_caption"):
             continue
 
         occupied = any(

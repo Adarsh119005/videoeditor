@@ -36,6 +36,7 @@ TRACK_HEIGHT = 56
 
 class Canvas(QWidget):
 
+    splitRequested = Signal()
     seekRequested = Signal(int)
     editRequested = Signal(object)
     mediaDropped = Signal(int, int)
@@ -51,7 +52,11 @@ class Canvas(QWidget):
         self.project = project
         self.t = 0
         self.pps = 60
-        self.selection = ""
+        self.selected_ids = set()
+        self._selection = ""
+        self.anchor = ""
+        self.marquee = None
+        self.split_mode = False
         self.drag = None
 
         self.setMinimumHeight(150)
@@ -145,6 +150,9 @@ class Canvas(QWidget):
 
         new = int(self.x(t))
 
+        if new == old:
+            return
+
         for x in (old, new):
 
             self.update(
@@ -168,7 +176,8 @@ class Canvas(QWidget):
 
         self.draw_ruler(p, r)
 
-        for index, track in enumerate(self.tracks()):
+        tracks = self.project.get("tracks") or self.tracks()
+        for index, track in enumerate(tracks):
 
             y = self.track_y(index)
 
@@ -201,6 +210,11 @@ class Canvas(QWidget):
                         y,
                         track["type"]
                     )
+
+        if self.marquee:
+            p.setPen(QPen(QColor("#EBC451"), 1))
+            p.setBrush(QColor(235,196,81,40))
+            p.drawRect(QRectF(*self.marquee).normalized())
 
         # Drag indicator
         if self.drag and self.drag[0] != "seek":
@@ -334,7 +348,7 @@ class Canvas(QWidget):
             return
 
         selected = (
-            clip["id"] == self.selection
+            clip["id"] in self.selected_ids
         )
 
         color = TRACK_COLORS.get(
@@ -441,84 +455,75 @@ class Canvas(QWidget):
     # MOUSE SELECTION
     # ==========================
 
-    def mousePressEvent(self, event):
+    @property
+    def selection(self):
+        return self._selection
 
+    @selection.setter
+    def selection(self, value):
+        self._selection = value
+        self.selected_ids = {value} if value else set()
+        self.anchor = value
+
+    def entries(self):
+        for row, track in enumerate(self.tracks()):
+            if track['type'] == 'video':
+                for i, item, a, b in self.clips():
+                    yield item, a, b, row, i
+            else:
+                for item in track.get('items', []):
+                    yield item, item['start'], item['start']+item['duration'], row, item['id']
+
+    def select_ids(self, ids, primary=None):
+        entries = list(self.entries())
+        self.selected_ids = set(ids) & {e[0]['id'] for e in entries}
+        self._selection = primary if primary in self.selected_ids else next((e[0]['id'] for e in entries if e[0]['id'] in self.selected_ids), '')
+        if self._selection:
+            entry = next(e for e in entries if e[0]['id'] == self._selection)
+            (self.selected if isinstance(entry[4], int) else self.layerSelected).emit(self._selection)
+        else:
+            self.selected.emit('')
+        self.update()
+
+    def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
-
-        x = event.position().x()
-        y = event.position().y()
-
-        track = self.track_at(y)
-
-        if track and x >= HEADER_WIDTH:
-
-            if track["type"] == "video":
-
-                for i, clip, start, end in self.clips():
-
-                    if self.x(start) <= x < self.x(end):
-
-                        self.selection = clip["id"]
-
-                        self.selected.emit(
-                            self.selection
-                        )
-
-                        mode = self.drag_mode(
-                            x, start, end
-                        )
-
-                        self.drag = (
-                            mode, i, x, x
-                        )
-
-                        self.update()
-                        return
-
-            else:
-
-                for item in track.get("items", []):
-
-                    start = item["start"]
-
-                    end = (
-                        start + item["duration"]
-                    )
-
-                    if self.x(start) <= x < self.x(end):
-
-                        self.selection = item["id"]
-
-                        self.layerSelected.emit(
-                            self.selection
-                        )
-
-                        mode = self.drag_mode(
-                            x, start, end
-                        )
-
-                        self.drag = (
-                            "layer_" + mode,
-                            item["id"],
-                            x,
-                            x
-                        )
-
-                        self.update()
-                        return
-
-        self.selection = ""
-
-        self.selected.emit("")
-
-        self.drag = ("seek",)
-
-        self.seekRequested.emit(
-            self.time_at(x)
-        )
-
-        self.update()
+        x, y = event.position().x(), event.position().y()
+        if y < RULER_HEIGHT:
+            self.marquee = None
+            self.drag = ("seek",)
+            self.seekRequested.emit(self.time_at(x))
+            return
+        mods = event.modifiers()
+        entries = list(self.entries())
+        for item, a, b, row, ident in entries:
+            if self.track_y(row) <= y < self.track_y(row)+TRACK_HEIGHT-6 and self.x(a) <= x < self.x(b):
+                uid = item['id']
+                if mods & Qt.ControlModifier:
+                    self.select_ids(self.selected_ids ^ {uid}, uid)
+                    self.anchor = uid
+                    return
+                if mods & Qt.ShiftModifier:
+                    anchor = next((e for e in entries if e[0]['id']==self.anchor and e[3]==row), None)
+                    lo, hi = sorted((anchor[1] if anchor else a, a))
+                    self.select_ids(self.selected_ids | {e[0]['id'] for e in entries if e[3]==row and lo<=e[1]<=hi}, uid)
+                    return
+                self.select_ids({uid}, uid)
+                self.anchor = uid
+                if self.split_mode:
+                    self.seekRequested.emit(self.time_at(x))
+                    self.splitRequested.emit()
+                    return
+                mode = self.drag_mode(x,a,b)
+                self.drag = (mode if isinstance(ident,int) else 'layer_'+mode, ident,x,x)
+                return
+        self.select_ids(set())
+        self.anchor = ""
+        if y >= RULER_HEIGHT and x >= HEADER_WIDTH:
+            self.marquee = (event.position(), event.position())
+        else:
+            self.drag = ('seek',)
+            self.seekRequested.emit(self.time_at(x))
 
     def drag_mode(self, x, start, end):
 
@@ -539,6 +544,11 @@ class Canvas(QWidget):
 
         x = event.position().x()
         y = event.position().y()
+
+        if self.marquee:
+            self.marquee = (self.marquee[0], event.position())
+            self.update()
+            return
 
         if self.drag:
 
@@ -610,6 +620,14 @@ class Canvas(QWidget):
 
     def mouseReleaseEvent(self, event):
 
+        if self.marquee:
+            a,b = self.marquee
+            self.marquee = None
+            rect = QRectF(a,b).normalized()
+            if rect.width()+rect.height() >= 5:
+                self.select_ids({item["id"] for item,start,end,row,_ in self.entries() if rect.intersects(QRectF(self.x(start),self.track_y(row),max(1,self.x(end)-self.x(start)),TRACK_HEIGHT-6))})
+            self.update()
+            return
         d = self.drag
 
         self.drag = None

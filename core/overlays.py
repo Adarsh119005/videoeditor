@@ -1,5 +1,6 @@
 from pathlib import Path
 from core.tracks import add_item, active_items
+from core.media import media_kind
 
 
 DEFAULT_OVERLAY_STYLE = {
@@ -12,6 +13,9 @@ DEFAULT_OVERLAY_STYLE = {
 
 
 def add_overlay(project, media, start):
+    kind=media_kind(media)
+    if kind not in ("image","video"):
+        raise ValueError("Select an image or video overlay.")
 
     return add_item(
         project,
@@ -23,7 +27,8 @@ def add_overlay(project, media, start):
 
         name=Path(media["path"]).name,
 
-        media_type=media.get("type", "video"),
+        media_type=kind,
+        muted=True,  # overlays are visual by default; enable audio explicitly
 
         style=DEFAULT_OVERLAY_STYLE.copy(),
 

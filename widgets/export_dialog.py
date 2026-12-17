@@ -1,258 +1,265 @@
 from pathlib import Path
 from copy import deepcopy
-import shutil
-import os
-import json
-import sys
-import subprocess
+import shutil,os,json,sys,subprocess,re
 from uuid import uuid4
 
-from PySide6.QtCore import QProcess, QUrl
+from PySide6.QtCore import QProcess,QUrl,Qt,QTimer
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QCheckBox, QComboBox, QProgressBar, QFileDialog, QMessageBox,
-)
-from engine.export_video import validate, duration_ms, layers
-try:
-    from core.text_styles import LOADED_FONTS
-except ImportError:
-    # Compatibility with the original project, before custom-font tracking.
-    LOADED_FONTS = []
+from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QLineEdit,
+    QPushButton,QCheckBox,QComboBox,QProgressBar,QFileDialog,QMessageBox,QFrame,QScrollArea,QWidget)
+from engine.export_video import (validate,duration_ms,layers,output_size,video_bitrate,
+                                 normalized_options,RESOLUTIONS,FPS_OPTIONS)
+try:from core.text_styles import LOADED_FONTS
+except ImportError:LOADED_FONTS=[]
 
+STYLE="""
+QDialog {background:#161819;color:#ecedeb;}
+QLabel {color:#d9dbd9;background:transparent;}
+QFrame#exportCard {background:#202325;border:1px solid #33383a;border-radius:10px;}
+QLineEdit,QComboBox {background:#292d2f;color:#eeeeee;border:1px solid #404547;border-radius:6px;padding:6px 8px;min-height:18px;}
+QCheckBox {color:#eeeeee;spacing:8px;padding:4px 2px;}
+QCheckBox::indicator {width:15px;height:15px;border:1px solid #687173;border-radius:3px;background:#292d2f;}
+QCheckBox::indicator:checked {background:#e5b950;border-color:#e5b950;}
+QPushButton {background:#2c3032;color:#eeeeee;border:1px solid #414749;border-radius:6px;padding:8px 15px;}
+QPushButton:hover {background:#414749;}
+QPushButton:disabled,QComboBox:disabled,QLineEdit:disabled {color:#666e70;}
+QPushButton#exportPrimary {background:#e5b950;color:#151819;font-weight:bold;border:0;}
+QPushButton#exportPrimary:disabled {background:#444748;color:#777;}
+QProgressBar {border:0;background:#303537;border-radius:4px;text-align:center;color:white;height:8px;}
+QProgressBar::chunk {background:#e5b950;border-radius:4px;}
+QScrollArea {background:transparent;border:0;}
+QWidget#exportScroll {background:transparent;}
+QScrollBar:vertical {background:#171b1d;width:10px;border:none;}
+QScrollBar::handle:vertical {background:#596164;border-radius:4px;min-height:28px;}
+QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0px;}
+QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
+"""
 
 class ExportDialog(QDialog):
-    def __init__(self, project, parent=None):
+    def __init__(self,project,parent=None):
         super().__init__(parent)
-        self.project = deepcopy(project)
-        self.setWindowTitle('Export video')
-        self.setMinimumWidth(460)
-        layout = QVBoxLayout(self)
-        title = QLabel('EXPORT VIDEO')
-        title.setStyleSheet('color:#EBC451;font-size:18px;font-weight:bold;')
-        layout.addWidget(title)
-        layout.addWidget(QLabel('Full HD • 60 FPS • MP4 / H.264'))
-        layout.addWidget(QLabel('Output file'))
-        row = QHBoxLayout()
-        layout.addLayout(row)
-        self.path = QLineEdit(str(Path.home() / 'Videos' / 'export.mp4'))
-        row.addWidget(self.path)
-        self.browse_button = QPushButton('Browse')
-        row.addWidget(self.browse_button)
-        self.browse_button.clicked.connect(self.browse)
-
-        self.optical = QCheckBox('Optical Flow')
-        self.optical.setChecked(False)
-        layout.addWidget(self.optical)
-        self.flow_quality = QComboBox()
-        self.flow_quality.addItem('Fast (recommended)', 'fast')
-        self.flow_quality.addItem('Fastest (up to 540p motion processing)', 'fastest')
-        self.flow_quality.addItem('High Quality (slow)', 'quality')
-        self.flow_quality.setEnabled(False)
-        layout.addWidget(self.flow_quality)
-        self.optical.toggled.connect(self.flow_quality.setEnabled)
-        note = QLabel(
-            'Optical Flow creates intermediate frames on the CPU. '
-            'Fast reduces motion-search cost; Fastest also reduces processing resolution '
-            'and may lose detail. High Quality is slower. Disable Optical Flow for quickest export.'
-        )
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        self.status = QLabel('Ready')
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        self.progress = QProgressBar()
-        layout.addWidget(self.progress)
-        row = QHBoxLayout()
-        layout.addLayout(row)
-        self.cancel = QPushButton('Close')
-        row.addWidget(self.cancel)
-        self.cancel.clicked.connect(self.stop)
-        self.go = QPushButton('Export Video')
-        self.go.setStyleSheet('QPushButton {background:#EBC451;color:#171717;font-weight:bold;padding:9px;border-radius:5px;}')
-        row.addWidget(self.go)
-        self.go.clicked.connect(self.start_or_open)
-
-        self.proc = QProcess(self)
-        self.proc.readyReadStandardOutput.connect(self.read)
-        self.proc.readyReadStandardError.connect(self.errors)
-        self.proc.finished.connect(self.export_finished)
-        self.proc.errorOccurred.connect(self.error)
-        self.buffer = ''
-        self.err = ''
-        self.temp = None
-        self.job = None
-        self.target = None
-        self.cancelled = False
-        self.phase = 'idle'
-
-    def set_phase(self, phase):
-        self.phase = phase
-        idle = phase == 'idle'
-        running = phase == 'rendering'
-        self.path.setEnabled(idle)
-        self.browse_button.setVisible(idle)
-        self.browse_button.setEnabled(idle)
-        self.optical.setEnabled(idle)
-        self.flow_quality.setEnabled(idle and self.optical.isChecked())
-        self.go.setVisible(not running)
-        self.go.setEnabled(not running)
-        self.go.setText('Open Folder' if phase == 'done' else 'Export Video')
-        self.cancel.setText('Cancel' if running else 'Close')
-        self.cancel.setEnabled(True)
-        self.cancel.setDefault(running)
-        self.go.setDefault(not running)
-
+        self.project=deepcopy(project);self.setWindowTitle("Export project")
+        self.resize(790,640);self.setMinimumSize(690,530);self.setStyleSheet(STYLE)
+        self.phase='idle';self.cancelled=False;self.job=None;self.targets=[];self.temps=[];self.stage=1;self.stage_count=1
+        root=QVBoxLayout(self);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
+        title=QLabel("Export project");title.setStyleSheet("font-size:21px;font-weight:700;color:#f2f2ef;")
+        root.addWidget(title)
+        outputs=QHBoxLayout()
+        self.video=QCheckBox("Video file");self.video.setChecked(True)
+        self.audio=QCheckBox("Separate audio file");self.audio.setChecked(False)
+        outputs.addWidget(self.video);outputs.addWidget(self.audio);outputs.addStretch()
+        root.addLayout(outputs)
+        content=QHBoxLayout();content.setSpacing(14);root.addLayout(content,1)
+        left=QFrame();left.setObjectName("exportCard");left.setFixedWidth(220)
+        l=QVBoxLayout(left);l.setContentsMargins(12,12,12,12);l.setSpacing(10)
+        preview=QLabel("Current preview");preview.setStyleSheet("font-weight:600;");l.addWidget(preview)
+        self.cover=QLabel();self.cover.setFixedSize(194,186);self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setStyleSheet("background:#0d0f10;border-radius:6px;color:#818b8d;")
+        self.preview_size=None
+        try:
+            viewport=parent.engine.active.widget.viewport()
+            if viewport.width()>0 and viewport.height()>0:
+                self.preview_size=[viewport.width(),viewport.height()]
+            pix=viewport.grab()
+            if not pix.isNull(): self.cover.setPixmap(pix.scaled(self.cover.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            else:self.cover.setText("Timeline preview")
+        except (AttributeError,RuntimeError):self.cover.setText("Timeline preview")
+        l.addWidget(self.cover)
+        self.summary=QLabel();self.summary.setWordWrap(True);self.summary.setStyleSheet("color:#c1c7c5;font-size:12px;")
+        l.addWidget(self.summary);l.addStretch()
+        content.addWidget(left)
+        right=QScrollArea();right.setWidgetResizable(True)
+        inside=QWidget();inside.setObjectName("exportScroll")
+        body=QVBoxLayout(inside);body.setContentsMargins(0,0,6,0);body.setSpacing(10)
+        right.setWidget(inside);content.addWidget(right,1)
+        output=QFrame();output.setObjectName("exportCard");form=QFormLayout(output);form.setContentsMargins(12,10,12,10);form.setSpacing(8)
+        safe=re.sub(r'[<>:"/\\|?*]','_',project.get('name','Export')).strip(' .') or 'Export'
+        self.name=QLineEdit(safe);form.addRow("File name",self.name)
+        dest=QHBoxLayout();self.folder=QLineEdit(str(Path.home()/"Videos"));self.browse_button=QPushButton("Browse")
+        self.browse_button.clicked.connect(self.browse);dest.addWidget(self.folder,1);dest.addWidget(self.browse_button)
+        form.addRow("Save in",dest);body.addWidget(output)
+        video=QFrame();video.setObjectName("exportCard");v=QVBoxLayout(video);v.setContentsMargins(12,10,12,10)
+        self.video_card=video
+        heading=QLabel("Video settings");heading.setStyleSheet("font-weight:600;color:#f0f1ed;");v.addWidget(heading)
+        self.video_options=QWidget();vf=QFormLayout(self.video_options);vf.setContentsMargins(0,0,0,0);vf.setSpacing(7)
+        self.resolution=self.combo([(str(x)+"p",x) for x in RESOLUTIONS],1080);vf.addRow("Resolution",self.resolution)
+        self.bitrate=self.combo([("Smaller file","compact"),("Recommended","recommended"),("Higher quality","high")],"recommended");vf.addRow("Bit rate",self.bitrate)
+        self.codec=self.combo([("H.264 (AVC)","h264"),("H.265 (HEVC)","h265")],"h264");vf.addRow("Codec",self.codec)
+        self.format=self.combo([("MP4","mp4"),("MOV","mov"),("MKV","mkv")],"mp4");vf.addRow("Container",self.format)
+        self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],60);vf.addRow("Frame rate",self.fps)
+        self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");vf.addRow(self.hq_scale)
+        self.optical=QCheckBox("Optical Flow (60 fps)");vf.addRow(self.optical)
+        self.flow_quality=self.combo([("Fast","fast"),("Fastest (540p motion)","fastest"),("High quality (slow)","quality")],"fast")
+        vf.addRow("Motion quality",self.flow_quality)
+        color=QLabel("Rec. 709 SDR");color.setStyleSheet("color:#9ea7a5;");vf.addRow("Color space",color)
+        v.addWidget(self.video_options)
+        body.addWidget(video)
+        audio=QFrame();audio.setObjectName("exportCard");a=QVBoxLayout(audio);a.setContentsMargins(12,10,12,10)
+        self.audio_card=audio
+        heading=QLabel("Audio settings");heading.setStyleSheet("font-weight:600;color:#f0f1ed;");a.addWidget(heading)
+        self.audio_options=QWidget();af=QFormLayout(self.audio_options);af.setContentsMargins(0,0,0,0)
+        self.audio_format=self.combo([("MP3","mp3"),("WAV (PCM)","wav"),("M4A (AAC)","m4a"),("FLAC (lossless)","flac")],"mp3")
+        af.addRow("Format",self.audio_format)
+        self.audio_bitrate=self.combo([(str(n)+" kbps",n) for n in (128,192,256,320)],192);af.addRow("Audio bitrate",self.audio_bitrate)
+        a.addWidget(self.audio_options)
+        msg=QLabel("Uncheck Video to export audio only. When both are selected, two files are created.");msg.setWordWrap(True);msg.setStyleSheet("color:#a5aeac;")
+        a.addWidget(msg);body.addWidget(audio);body.addStretch()
+        self.status=QLabel("Ready");self.status.setWordWrap(True);root.addWidget(self.status)
+        self.progress=QProgressBar();self.progress.setRange(0,100);self.progress.setValue(0);self.progress.setVisible(False);root.addWidget(self.progress)
+        footer=QHBoxLayout();self.estimate=QLabel();footer.addWidget(self.estimate,1)
+        self.cancel=QPushButton("Close");self.cancel.clicked.connect(self.stop);footer.addWidget(self.cancel)
+        self.go=QPushButton("Export");self.go.setObjectName("exportPrimary");self.go.clicked.connect(self.start_or_open);footer.addWidget(self.go);root.addLayout(footer)
+        self.controls=(self.name,self.folder,self.browse_button,self.video,self.audio,self.video_options,self.audio_options)
+        for widget in (self.video,self.audio,self.optical,self.hq_scale):widget.toggled.connect(self.update_options)
+        for widget in (self.resolution,self.bitrate,self.codec,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality):
+            widget.currentIndexChanged.connect(self.update_options)
+        self.name.textChanged.connect(self.update_options)
+        self.folder.textChanged.connect(self.update_options)
+        self.proc=QProcess(self);self.proc.readyReadStandardOutput.connect(self.read);self.proc.readyReadStandardError.connect(self.errors)
+        self.proc.finished.connect(self.export_finished);self.proc.errorOccurred.connect(self.error)
+        self.err=self.buffer='';self.total=max(1,duration_ms(self.project)*1000)
+        self.update_options()
+    @staticmethod
+    def combo(values,default):
+        box=QComboBox()
+        for text,value in values:box.addItem(text,value)
+        box.setCurrentIndex(max(0,box.findData(default)));return box
+    def options(self):
+        return normalized_options(dict(resolution=self.resolution.currentData(),fps=self.fps.currentData(),
+            codec=self.codec.currentData(),format=self.format.currentData(),bitrate=self.bitrate.currentData(),
+            audio_format=self.audio_format.currentData(),audio_bitrate=self.audio_bitrate.currentData(),
+            hq_scale=self.hq_scale.isChecked()))
+    def update_options(self,*_):
+        idle=self.phase=='idle'
+        self.video_card.setVisible(self.video.isChecked())
+        self.audio_card.setVisible(self.audio.isChecked())
+        self.video_options.setEnabled(idle and self.video.isChecked())
+        self.audio_options.setEnabled(idle and self.audio.isChecked())
+        flow_allowed=idle and self.video.isChecked() and self.fps.currentData()==60
+        self.optical.setEnabled(flow_allowed)
+        self.flow_quality.setEnabled(flow_allowed and self.optical.isChecked())
+        self.audio_bitrate.setEnabled(idle and (self.video.isChecked() or (self.audio.isChecked() and self.audio_format.currentData() in ('mp3','m4a'))))
+        # Audio bitrate also applies to AAC in the video. Keep a sensible default
+        # when the audio section is disabled.
+        self.go.setEnabled(idle and (self.video.isChecked() or self.audio.isChecked()) or self.phase=='done')
+        o=self.options();seconds=duration_ms(self.project)/1000;kbps=0;lines=[]
+        if self.video.isChecked():
+            w,h=output_size(self.project,o);vb=video_bitrate(self.project,o);kbps+=vb+o['audio_bitrate']
+            lines.append(f"Video\n{w} × {h} • {o['fps']} fps\n{o['codec'].upper()} / {o['format'].upper()}\n~{vb/1000:.1f} Mbps")
+        if self.audio.isChecked():
+            ak={'wav':1536,'flac':900}.get(o['audio_format'],o['audio_bitrate']);kbps+=ak
+            lines.append(f"Audio\n{o['audio_format'].upper()} • 48 kHz stereo")
+        self.summary.setText("\n\n".join(lines) if lines else "Select an output.")
+        self.estimate.setText(f"{int(seconds//60):02d}:{int(seconds%60):02d}  •  Estimated {seconds*kbps/8000:.1f} MB")
+    def set_phase(self,phase):
+        self.phase=phase;idle=phase=='idle';running=phase=='rendering'
+        for widget in self.controls:widget.setEnabled(idle)
+        self.go.setVisible(not running);self.go.setText("Open Folder" if phase=='done' else "Export")
+        self.cancel.setText("Cancel" if running else "Close");self.cancel.setEnabled(True)
+        self.progress.setVisible(running or phase=='done');self.update_options()
     def browse(self):
-        if self.phase != 'idle':
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, 'Export video', self.path.text(), 'MP4 (*.mp4)')
-        if path:
-            self.path.setText(path)
-
+        if self.phase!='idle':return
+        folder=QFileDialog.getExistingDirectory(self,"Choose export folder",self.folder.text())
+        if folder:self.folder.setText(folder)
     def start_or_open(self):
-        if self.phase == 'done':
-            self.open_folder()
-        elif self.phase == 'idle':
-            self.start()
-
-    def open_folder(self):
-        if self.target and self.target.is_file():
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.target.parent))):
-                QMessageBox.warning(self, 'Open Folder', 'Could not open ' + str(self.target.parent))
-        else:
-            QMessageBox.warning(self, 'Open Folder', 'The exported file has moved or been deleted.')
-
+        if self.phase=='done':
+            if self.targets and self.targets[0].parent.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.targets[0].parent)))
+            else:QMessageBox.warning(self,"Open Folder","Export folder no longer exists.")
+        elif self.phase=='idle':self.start()
     def start(self):
-        if self.phase != 'idle' or self.proc.state() != QProcess.ProcessState.NotRunning:
-            return
-        self.temp = self.job = None
+        if self.phase!='idle' or self.proc.state()!=QProcess.ProcessState.NotRunning:return
+        self.job=None;self.targets=[];self.temps=[]
         try:
-            validate(self.project)
-            ffmpeg = shutil.which('ffmpeg')
-            ffprobe = shutil.which('ffprobe')
-            if not ffmpeg or not ffprobe:
-                raise ValueError('Install FFmpeg and FFprobe and add them to PATH.')
-            if not self.path.text().strip():
-                raise ValueError('Choose an output file.')
-            self.target = Path(self.path.text().strip()).expanduser().resolve().with_suffix('.mp4')
-            sources = (list(self.project.get('clips', [])) +
-                       [i for _, i in layers(self.project) if i.get('path')] +
-                       self.project.get('media', []))
-            if any(Path(c['path']).resolve() == self.target for c in sources if c.get('path')):
-                raise ValueError('Choose a different file from the source video.')
-            if self.target.exists() and QMessageBox.question(
-                    self, 'Overwrite?', str(self.target)) != QMessageBox.StandardButton.Yes:
-                return
-            self.target.parent.mkdir(parents=True, exist_ok=True)
-            self.temp = self.target.with_name('.export-' + uuid4().hex + '.mp4')
-            self.job = self.temp.with_suffix('.json')
-            optical = self.flow_quality.currentData() if self.optical.isChecked() else False
-            self.job.write_text(json.dumps(dict(
-                project=self.project, output=str(self.temp),
-                ffmpeg=ffmpeg, ffprobe=ffprobe, optical=optical,
-                fonts=list(LOADED_FONTS)), ensure_ascii=False), encoding='utf-8')
-            cmd = [sys.executable,
-                   str(Path(__file__).resolve().parents[1] / 'engine' / 'export_worker.py'),
-                   str(self.job)]
-            self.total = duration_ms(self.project) * 1000
-        except Exception as e:
-            self.cleanup()
-            QMessageBox.warning(self, 'Export', str(e))
-            return
-
-        self.cancelled = False
-        self.err = ''
-        self.buffer = ''
-        self.progress.setValue(0)
-        self.set_phase('rendering')
-        self.status.setText('Rendering video with Optical Flow…' if optical else 'Rendering video…')
-        self.proc.start(cmd[0], cmd[1:])
-
+            video=self.video.isChecked();audio=self.audio.isChecked()
+            if not(video or audio):raise ValueError("Select video or audio.")
+            validate(self.project,video=video)
+            ffmpeg=shutil.which('ffmpeg');ffprobe=shutil.which('ffprobe')
+            if not ffmpeg or not ffprobe:raise ValueError('Install FFmpeg and FFprobe and add them to PATH.')
+            name=self.name.text().strip()
+            if not name or re.search(r'[<>:"/\\|?*\x00-\x1f]',name) or name.endswith(('.', ' ')):
+                raise ValueError("Enter a valid file name without a path or extension.")
+            if name.upper().split('.')[0] in {'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]}:
+                raise ValueError("Choose a different file name.")
+            if not self.folder.text().strip():raise ValueError("Choose an export folder.")
+            folder=Path(self.folder.text().strip()).expanduser().resolve()
+            o=self.options();requested=[]
+            if video:requested.append(('video',o['format']))
+            if audio:requested.append(('audio',o['audio_format']))
+            self.targets=[folder/(name+'.'+ext) for mode,ext in requested]
+            sources=list(self.project.get('clips',[]))+[i for _,i in layers(self.project) if i.get('path')]+self.project.get('media',[])
+            protected={Path(c['path']).resolve() for c in sources if c.get('path')}
+            protected.update(Path(path).resolve() for c in sources for k in ('path','cutout','preview_path') if (path:=c.get('bg_removal',{}).get(k)))
+            if any(t.resolve() in protected for t in self.targets):raise ValueError("Choose a destination different from the source media.")
+            exists=[str(t) for t in self.targets if t.exists()]
+            if exists and QMessageBox.question(self,"Replace existing files?","\n".join(exists))!=QMessageBox.StandardButton.Yes:return
+            folder.mkdir(parents=True,exist_ok=True)
+            uid=uuid4().hex;self.temps=[folder/('.export-'+uid+'-'+mode+'.'+ext) for mode,ext in requested]
+            self.job=folder/('.export-'+uid+'.json')
+            optical=self.flow_quality.currentData() if video and o['fps']==60 and self.optical.isChecked() else False
+            self.job.write_text(json.dumps(dict(project=self.project,outputs=[dict(mode=mode,path=str(path)) for (mode,_),path in zip(requested,self.temps)],
+                ffmpeg=ffmpeg,ffprobe=ffprobe,optical=optical,options=o,preview_size=self.preview_size,fonts=list(LOADED_FONTS)),ensure_ascii=False),encoding='utf-8')
+        except Exception as error:
+            self.cleanup();QMessageBox.warning(self,"Export",str(error));return
+        self.cancelled=False;self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
+        self.progress.setValue(0);self.set_phase('rendering');self.status.setText("Preparing export…")
+        worker=Path(__file__).resolve().parents[1]/'engine'/'export_worker.py'
+        self.proc.start(sys.executable,[str(worker),str(self.job)])
     def read(self):
-        self.buffer += bytes(self.proc.readAllStandardOutput()).decode(errors='replace')
+        self.buffer+=bytes(self.proc.readAllStandardOutput()).decode(errors='replace')
         while '\n' in self.buffer:
-            line, self.buffer = self.buffer.split('\n', 1)
-            if line.startswith('out_time_us='):
+            line,self.buffer=self.buffer.split('\n',1);line=line.strip()
+            if line.startswith('EXPORT_STAGE='):
                 try:
-                    progress = int(int(line.split('=')[1]) / self.total * 100)
-                    self.progress.setValue(max(self.progress.value(), max(0, min(99, progress))))
-                except (ValueError, ZeroDivisionError):
-                    pass
-
+                    ratio,mode=line.split('=',1)[1].split(':',1);self.stage,self.stage_count=map(int,ratio.split('/'))
+                    self.status.setText(f"Exporting {mode} ({self.stage}/{self.stage_count})…")
+                except ValueError:pass
+            elif line.startswith('out_time_us='):
+                try:
+                    frac=max(0,min(1,int(line.split('=')[1])/self.total))
+                    n=int(100*(self.stage-1+frac)/self.stage_count)
+                    self.progress.setValue(max(self.progress.value(),min(99,n)))
+                except (ValueError,ZeroDivisionError):pass
     def errors(self):
-        self.err = (self.err + bytes(self.proc.readAllStandardError()).decode(errors='replace'))[-5000:]
-
+        self.err=(self.err+bytes(self.proc.readAllStandardError()).decode(errors='replace'))[-5000:]
     def stop(self):
-        if self.phase != 'rendering':
-            self.reject()
-            return
-        if self.cancelled:
-            return
-        self.cancelled = True
-        self.cancel.setEnabled(False)
-        self.status.setText('Cancelling…')
-        if self.proc.state() != QProcess.ProcessState.NotRunning:
-            pid = self.proc.processId()
-            if os.name == 'nt' and pid:
-                # Kill the whole worker/FFmpeg tree so that rendering really stops.
-                try:
-                    subprocess.run(
-                        ['taskkill', '/PID', str(pid), '/T', '/F'],
-                        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
-                        timeout=5,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            self.proc.kill()
-        else:
-            self.export_finished(-1, QProcess.ExitStatus.CrashExit)
-
-    def error(self, error):
-        if error == QProcess.ProcessError.FailedToStart:
-            self.export_finished(-1, QProcess.ExitStatus.CrashExit)
-
+        if self.phase!='rendering':self.reject();return
+        if self.cancelled:return
+        self.cancelled=True;self.cancel.setEnabled(False);self.status.setText("Cancelling…")
+        if self.proc.state()!=QProcess.ProcessState.NotRunning:
+            pid=self.proc.processId()
+            if os.name=='nt' and pid:
+                try:subprocess.run(['taskkill','/PID',str(pid),'/T','/F'],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=5)
+                except (OSError,subprocess.TimeoutExpired):pass
+                self.proc.kill()
+            else:
+                self.proc.terminate()
+                QTimer.singleShot(2500,lambda:self.proc.kill() if self.phase=='rendering' and self.cancelled else None)
+        else:self.export_finished(-1,QProcess.ExitStatus.CrashExit)
+    def error(self,error):
+        if error==QProcess.ProcessError.FailedToStart:self.export_finished(-1,QProcess.ExitStatus.CrashExit)
     def cleanup(self):
-        for p in (self.job, self.temp):
-            if p:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-    def export_finished(self, code, status):
-        if self.phase != 'rendering':
-            return
-        self.read()
-        self.errors()
+        for path in [self.job]+self.temps:
+            if path:
+                try:path.unlink(missing_ok=True)
+                except OSError:pass
+    def export_finished(self,code,status):
+        if self.phase!='rendering':return
+        self.read();self.errors()
         try:
-            if not self.cancelled and code == 0 and status == QProcess.ExitStatus.NormalExit:
-                if not self.temp.is_file() or self.temp.stat().st_size == 0:
-                    raise OSError('FFmpeg did not create a video file.')
-                os.replace(self.temp, self.target)
-                self.cleanup()
-                self.progress.setValue(100)
-                self.status.setText('Export completed: ' + str(self.target))
-                self.set_phase('done')
-                return
-            self.status.setText(
-                'Cancelled' if self.cancelled else
-                'Export failed: ' + (self.err or self.proc.errorString()))
-        except OSError as e:
-            self.status.setText('Export failed: ' + str(e))
-        self.cleanup()
-        self.set_phase('idle')
-
-    def closeEvent(self, event):
-        if self.phase == 'rendering':
-            self.stop()
-            event.ignore()
-        else:
-            super().closeEvent(event)
-
+            if not self.cancelled and code==0 and status==QProcess.ExitStatus.NormalExit:
+                if not self.temps or any(not p.is_file() or not p.stat().st_size for p in self.temps):raise OSError("Export did not produce all requested files.")
+                # Commit only after all requested encodes have completed.
+                for temp,target in zip(self.temps,self.targets):os.replace(temp,target)
+                self.cleanup();self.progress.setValue(100)
+                self.status.setText("Export completed: "+", ".join(p.name for p in self.targets))
+                self.set_phase('done');return
+            self.status.setText("Cancelled" if self.cancelled else "Export failed: "+(self.err or self.proc.errorString()))
+        except OSError as error:self.status.setText("Export failed: "+str(error))
+        self.cleanup();self.set_phase('idle')
+    def closeEvent(self,event):
+        if self.phase=='rendering':self.stop();event.ignore()
+        else:super().closeEvent(event)
     def reject(self):
-        if self.phase == 'rendering':
-            self.stop()
-        else:
-            super().reject()
+        if self.phase=='rendering':self.stop()
+        else:super().reject()

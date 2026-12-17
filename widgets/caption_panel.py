@@ -55,6 +55,7 @@ class CaptionPanel(QWidget):
             "Hindi (हिंदी)", "hi"
         )
 
+        self.language.addItem("Hinglish (Roman Hindi)", "hi-roman")
         layout.addWidget(self.language)
 
         # Model
@@ -63,21 +64,14 @@ class CaptionPanel(QWidget):
 
         self.model = QComboBox()
 
-        self.model.addItem(
-            "Tiny - Fastest", "tiny"
-        )
-
-        self.model.addItem(
-            "Base - Recommended", "base"
-        )
-
-        self.model.addItem(
-            "Small - Higher accuracy", "small"
-        )
-
-        self.model.setCurrentIndex(0)
-
+        self._generic_model = "tiny"
         layout.addWidget(self.model)
+        self.model_hint = QLabel()
+        self.model_hint.setWordWrap(True)
+        layout.addWidget(self.model_hint)
+        self.language.currentIndexChanged.connect(self.update_models)
+        self.model.currentIndexChanged.connect(self.remember_generic_model)
+        self.update_models()
 
         # Words per caption
 
@@ -201,6 +195,36 @@ class CaptionPanel(QWidget):
         layout.setSpacing(6)
 
         layout.addStretch()
+
+    def remember_generic_model(self, *_):
+        model = self.model.currentData()
+        if model in ("tiny", "base", "small"):
+            self._generic_model = model
+
+    def update_models(self, *_):
+        language = self.language.currentData()
+        blocked = self.model.blockSignals(True)
+        try:
+            self.model.clear()
+            if language == "hi":
+                self.model.addItem("Hindi-specialized Small", "hindi-small")
+                self.model_hint.setText(
+                    "Hindi script. First use may download ~487 MB."
+                )
+            elif language == "hi-roman":
+                self.model.addItem("Hinglish Swift (INT8)", "hinglish-swift")
+                self.model_hint.setText(
+                    "Roman Hindi. First use may download ~81 MB."
+                )
+            else:
+                self.model.addItem("Tiny - Fastest", "tiny")
+                self.model.addItem("Base - Recommended", "base")
+                self.model.addItem("Small - Higher accuracy", "small")
+                self.model.setCurrentIndex(max(0, self.model.findData(self._generic_model)))
+                self.model_hint.setText("")
+            self.model_hint.setVisible(language in ("hi", "hi-roman"))
+        finally:
+            self.model.blockSignals(blocked)
 
     def generate(self):
 

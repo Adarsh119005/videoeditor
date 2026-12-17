@@ -6,21 +6,29 @@ from PySide6.QtWidgets import (
     QLabel,
     QSlider,
     QSpinBox,
-    QPushButton
+    QPushButton, QCheckBox
 )
+
+
+from widgets.batch_controls import (MixedNumber, selection_targets, before_edit,
+                                   load_check, check_value)
 
 
 class OverlayInspector(QWidget):
 
     changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, bg_controller=None):
 
         super().__init__(parent)
 
         self.item = None
+        self.items = []
+        self.target_provider = None
+        self.before_change = None
         self.loading = False
         self.rows = {}
+        self.bindings = {}
 
         self.layout = QVBoxLayout(self)
 
@@ -46,6 +54,14 @@ class OverlayInspector(QWidget):
         )
 
         self.layout.addWidget(reset)
+        self.audio=QCheckBox("Include overlay audio")
+        self.audio.stateChanged.connect(self.toggle_audio)
+        self.layout.addWidget(self.audio)
+        self.bg_panel = None
+        if bg_controller is not None:
+            from widgets.background_remover import BackgroundPanel
+            self.bg_panel = BackgroundPanel(bg_controller)
+            self.layout.addWidget(self.bg_panel)
         self.layout.addStretch()
 
     def add_slider(
@@ -66,13 +82,7 @@ class OverlayInspector(QWidget):
         spin.setValue(default)
         spin.setFixedWidth(60)
 
-        slider.valueChanged.connect(spin.setValue)
-        spin.valueChanged.connect(slider.setValue)
-
-        spin.valueChanged.connect(
-            lambda value, k=key:
-            self.set_value(k, value)
-        )
+        self.bindings[key] = MixedNumber(spin,lambda value,k=key:self.set_value(k,value),slider)
 
         row.addWidget(label)
         row.addWidget(slider, 1)
@@ -86,42 +96,53 @@ class OverlayInspector(QWidget):
             default
         )
 
-    def select_overlay(self, item):
+    def targets(self):
+        return selection_targets(self.item,self.items,self.target_provider)
 
-        self.loading = True
-        self.item = item
+    def select_overlay(self, item, items=None):
+        self.loading=True
+        self.item=item
+        self.items=selection_targets(item,items or [item])
+        count=len(self.items)
+        videos=[i for i in self.items if i.get("media_type")=="video"]
+        self.audio.setVisible(bool(videos))
+        load_check(self.audio,[not i.get("muted",True) for i in videos])
+        if self.bg_panel is not None:
+            self.bg_panel.select(item if count==1 else None,overlay=True)
+        self.name.setText(f"{count} overlays selected" if count>1 else item.get("name","Overlay"))
+        for key,(_,_,default) in self.rows.items():
+            self.bindings[key].load([int(i.get("style",{}).get(key,default)) for i in self.items])
+        self.loading=False
 
-        self.name.setText(
-            item.get("name", "Overlay")
-        )
-
-        style = item.setdefault("style", {})
-
-        for key, (slider, spin, default) in self.rows.items():
-
-            value = int(
-                style.get(key, default)
-            )
-
-            slider.setValue(value)
-            spin.setValue(value)
-
-        self.loading = False
-
-    def set_value(self, key, value):
-
-        if self.loading or self.item is None:
+    def set_value(self,key,value):
+        targets=self.targets()
+        if self.loading or not targets or all(i.get("style",{}).get(key)==value for i in targets):
             return
+        before_edit(self,key,targets)
+        for item in targets:
+            item.setdefault("style",{})[key]=value
+        self.changed.emit()
 
-        self.item.setdefault("style", {})[key] = value
-
+    def toggle_audio(self,state):
+        checked=check_value(state)
+        targets=[i for i in self.targets() if i.get("media_type")=="video"]
+        if self.loading or checked is None or not targets:
+            return
+        before_edit(self,"audio",targets)
+        for item in targets:
+            item["muted"]=not checked
+        load_check(self.audio,[checked])
         self.changed.emit()
 
     def reset_settings(self):
-
-        if self.item is None:
+        targets=self.targets()
+        if self.loading or not targets:
             return
-
-        for key, (slider, spin, default) in self.rows.items():
-
-            spin.setValue(default)
+        before_edit(self,"reset.transform",targets)
+        # Write every default directly, including rows where the primary was
+        # already at its default and no valueChanged signal would be emitted.
+        for key,(_,_,default) in self.rows.items():
+            for item in targets:
+                item.setdefault("style",{})[key]=default
+            self.bindings[key].load([default])
+        self.changed.emit()

@@ -1,4 +1,4 @@
-"""Low-latency, bounded CPU preview colour processing (not the export renderer)."""
+"""Size-aware, bounded CPU preview processing, with shared colour math for export."""
 from threading import Condition, Thread
 from time import monotonic
 
@@ -6,13 +6,49 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal, Qt
 from PySide6.QtGui import QImage, QTransform
 
-# Long edge, short edge, maximum filtered preview frame rate.
+# Fallback dimensions when no viewport is provided, and frame-rate cap.
+# In the editor the physical preview size, not these defaults, determines
+# resolution. Only explicit Low quality is allowed to undersample the view.
 QUALITY = {
     "Low": (320, 180, 30),
-    "Medium": (480, 270, 30),
-    "High": (720, 405, 30),
-    "Full": (1280, 720, 60),
+    "Medium": (720, 405, 30),
+    "High": (1080, 608, 30),
+    "Full": (1920, 1080, 60),
 }
+
+
+def preview_size(width, height, quality, viewport=None):
+    """Fit to the displayed source aspect ratio, never upscale source pixels.
+
+    viewport is the logical video viewport multiplied by display pixel ratio
+    and clip zoom. Preserve visible pixel detail regardless of CPU load.
+    """
+    if min(width, height) <= 0:
+        raise ValueError("Invalid video frame size")
+    long_edge, short_edge, _ = QUALITY[quality]
+    fallback_w, fallback_h = (
+        (long_edge, short_edge) if width >= height else (short_edge, long_edge)
+    )
+    if viewport is None:
+        factor = min(fallback_w / width, fallback_h / height)
+    else:
+        view_w, view_h = viewport
+        fitted = min(max(1, view_w) / width, max(1, view_h) / height)
+        if quality == "Low":
+            factor = fitted * 0.65
+        elif quality == "Medium":
+            factor = fitted
+        elif quality == "High":
+            factor = fitted * 1.5
+        else:
+            # Prefer source detail up to 1080p, or the screen's actual
+            # displayed size if a larger display/zoom needs more pixels.
+            factor = max(fitted, min(fallback_w / width, fallback_h / height))
+    factor = min(1.0, factor)
+    # Ceil so rendering the fitted area never magnifies by a rounding pixel.
+    from math import ceil
+    return min(width, max(1, ceil(width * factor))), min(height, max(1, ceil(height * factor)))
+
 
 class FrameReadError(RuntimeError):
     pass
@@ -38,7 +74,7 @@ class MappedFrame:
 
 
 class ColourProcessor:
-    """All controls operate on the small preview image, never the GUI thread."""
+    """Colour math operates on worker-owned pixels, never the GUI thread."""
     def __init__(self):
         self.vignette = None
         self.rng = np.random.default_rng()
@@ -84,9 +120,25 @@ class ColourProcessor:
             v = (v - .5) * (1. + contrast * (1. if contrast > 0 else .8)) + .5
             self._lut = np.clip(v, 0., 1.)
             self._lut_key = key
-        rgb = np.empty(rgba.shape[:2]+(3,), dtype=np.float32)
-        for channel in range(3):
-            rgb[..., channel] = self._lut[rgba[..., channel], channel]
+        if not any((highlights, brilliance, sat, sharpen, clarity, vignette, particles)):
+            # Pointwise-only adjustments can be fused into an 8-bit LUT. No
+            # float image, neighborhood blur, or temporary full-frame RGB.
+            lut = self._lut
+            if fade:
+                lut = lut * (1.-fade*.35) + fade*.20
+            lut = np.rint(np.clip(lut, 0., 1.) * 255.).astype(np.uint8)
+            for channel in range(3):
+                rgba[..., channel] = lut[rgba[..., channel], channel]
+            return
+        if key == (0., 0., 0., 0.):
+            # Planar RGB makes channel-wise luminance math contiguous.
+            rgb = np.moveaxis(rgba[..., :3], -1, 0).astype(np.float32, order="C")
+            rgb *= np.float32(1. / 255.)
+        else:
+            rgb = np.empty((3,) + rgba.shape[:2], dtype=np.float32)
+            for channel in range(3):
+                rgb[channel] = self._lut[rgba[..., channel], channel]
+        rgb = np.moveaxis(rgb, 0, -1)
 
         if highlights:
             lum = self.luminance(rgb)
@@ -96,12 +148,25 @@ class ColourProcessor:
             rgb += (1.-lum)**2 * brilliance * .20
         if sat:
             gray = self.luminance(rgb)
-            rgb -= gray
             rgb *= 1.+sat
+            gray *= -sat
             rgb += gray
         np.clip(rgb, 0., 1., out=rgb)
         if sharpen:
-            rgb += (rgb - self.blur(rgb)) * sharpen * 1.5
+            # Same cross-shaped unsharp filter as before, but calculate the
+            # high-frequency residual directly. No padded full-frame image.
+            detail = rgb * 4.
+            detail[1:] -= rgb[:-1]
+            detail[:-1] -= rgb[1:]
+            detail[:, 1:] -= rgb[:, :-1]
+            detail[:, :-1] -= rgb[:, 1:]
+            # Replicate border pixels, including one-pixel dimensions.
+            detail[0] -= rgb[0]
+            detail[-1] -= rgb[-1]
+            detail[:, 0] -= rgb[:, 0]
+            detail[:, -1] -= rgb[:, -1]
+            detail *= sharpen * 1.5 / 8.
+            rgb += detail
         if clarity:
             rgb += (rgb - self.big_blur(rgb)) * clarity * .8
         if fade:
@@ -123,7 +188,7 @@ class ColourProcessor:
         np.rint(rgb, out=rgb)
         rgba[..., :3] = rgb.astype(np.uint8)
 
-    def image(self, frame, settings, quality, factor):
+    def image(self, frame, settings, quality, viewport=None):
         try:
             image = frame.toImage()
             if image.isNull():
@@ -138,16 +203,15 @@ class ColourProcessor:
         if hasattr(frame, "mirrored") and frame.mirrored():
             image = image.mirrored(True, False)
 
-        long_edge, short_edge, _ = QUALITY[quality]
-        long_edge = max(240, int(long_edge * factor))
-        short_edge = max(135, int(short_edge * factor))
-        if image.width() < image.height():
-            long_edge, short_edge = short_edge, long_edge
-        if image.width() > long_edge or image.height() > short_edge:
-            image = image.scaled(long_edge, short_edge,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation if quality == "Full"
-                else Qt.TransformationMode.FastTransformation)
+        # Use one high-quality resample before colour processing, preserving
+        # the actual fitted preview size. This replaces the old fixed
+        # 480x270 Medium cap and adaptive factor that caused blurry previews.
+        if not isinstance(viewport, (tuple, list)):
+            viewport = None
+        w, h = preview_size(image.width(), image.height(), quality, viewport)
+        if (w, h) != (image.width(), image.height()):
+            image = image.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
         # Detach if conversion returned a shared image of the original frame.
         h, w = image.height(), image.width()
@@ -173,11 +237,11 @@ class PreviewFilter(QObject):
         self._result = None
         self._notification_pending = False
 
-    def submit(self, frame, settings, quality, generation):
+    def submit(self, frame, settings, quality, generation, viewport=None):
         with self._condition:
             if self._closed:
                 return
-            self._pending = (frame, dict(settings), quality, generation)
+            self._pending = (frame, dict(settings), quality, generation, viewport)
             if self._thread is None:
                 self._thread = Thread(target=self._run, name="preview-colour", daemon=True)
                 self._thread.start()
@@ -221,8 +285,6 @@ class PreviewFilter(QObject):
 
     def _run(self):
         processor = ColourProcessor()
-        factor = 1.
-        last_quality = None
         last_finished = 0.
         while True:
             with self._condition:
@@ -236,22 +298,13 @@ class PreviewFilter(QObject):
                 if wait > 0:
                     self._condition.wait(timeout=wait)
                     continue
-                frame, settings, quality, generation = self._pending
+                frame, settings, quality, generation, viewport = self._pending
                 self._pending = None
-            if quality != last_quality:
-                factor = 1.
-                last_quality = quality
             started = monotonic()
             try:
-                image = processor.image(frame, settings, quality, factor)
-                elapsed = monotonic()-started
-                # Adaptive resolution only for speed-oriented quality modes.
-                # Full deliberately prioritizes detail.
-                if quality != "Full":
-                    if elapsed > .035:
-                        factor = max(.55, factor*.85)
-                    elif elapsed < .014:
-                        factor = min(1., factor+.035)
+                image = processor.image(frame, settings, quality, viewport)
+                # Keep resolution stable. If CPU time is tight, overwrite the
+                # pending frame instead of progressively degrading sharpness.
                 self._publish(generation, image)
             except FrameReadError as error:
                 self._publish(generation, None, "Frame read: " + str(error))

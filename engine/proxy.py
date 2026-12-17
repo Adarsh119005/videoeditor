@@ -34,7 +34,7 @@ FLAGS = 0x08000000 if os.name == "nt" else 0
 
 def _key(path):
     st = os.stat(path)
-    raw = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+    raw = f"{path}|{st.st_size}|{int(st.st_mtime)}|alltracks"
     return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()[:20]
 
 
@@ -134,7 +134,7 @@ class ProxyManager(QObject):
             vf.append("fps=30")
         vf.append("scale=-2:'min(720,ih)'")
         cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-               "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+               "-i", path, "-map", "0:v:0", "-map", "0:a?",
                "-vf", ",".join(vf),
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
                "-g", "15", "-keyint_min", "15", "-sc_threshold", "0",

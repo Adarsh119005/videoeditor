@@ -9,9 +9,7 @@ from PySide6.QtGui import (
     QPen
 )
 
-from PySide6.QtWidgets import QGraphicsItem
-
-from widgets.outlined_item import OutlinedPathItem
+from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem
 
 from core.tracks import active_items
 
@@ -83,6 +81,7 @@ class CaptionRenderer:
             style.get("size", 36),
             style.get("bold", True),
             style.get("italic", False),
+            style.get("underline", False),
             tuple(word["text"] for word in words),
             style.get("stroke_width", 3),
             style.get("stroke_color", "#000000")
@@ -95,6 +94,7 @@ class CaptionRenderer:
             font.setPixelSize(max(1, int(style.get("size", 36))))
             font.setBold(style.get("bold", True))
             font.setItalic(style.get("italic", False))
+            font.setUnderline(style.get("underline", False))
             metrics = QFontMetricsF(font)
             widths = [metrics.horizontalAdvance(word["text"]) for word in words]
             spacing = metrics.horizontalAdvance(" ")
@@ -112,27 +112,18 @@ class CaptionRenderer:
                     word["text"]
                 )
 
-                graphics = OutlinedPathItem(path)
+                graphics = QGraphicsPathItem(path)
 
-                pen = QPen(QColor(
-                    style.get(
-                        "stroke_color",
-                        "#000000"
-                    )
-                ))
-
-                pen.setWidthF(
-                    style.get("stroke_width", 3)
-                )
-
-                pen.setJoinStyle(
-                    Qt.PenJoinStyle.RoundJoin
-                )
-
-                if style.get("stroke_width", 3) > 0:
-                    graphics.setPen(pen)
+                stroke = float(style.get("stroke_width",3))
+                if stroke <= 0:
+                    # Qt treats width=0 as a visible cosmetic 1-pixel pen.
+                    pen = QPen(Qt.PenStyle.NoPen)
                 else:
-                    graphics.setPen(QPen(Qt.PenStyle.NoPen))
+                    pen = QPen(QColor(style.get("stroke_color","#000000")))
+                    pen.setWidthF(stroke)
+                    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
+                graphics.setPen(pen)
 
                 graphics.setZValue(1000)
 

@@ -21,7 +21,8 @@ from PySide6.QtGui import (
     QPolygonF
 )
 
-from core.editing import duration
+from core.editing import duration,clip_duration
+from core.media import media_kind
 from core.keyframes import keyframe_times
 from core.tracks import (
     ensure_tracks,
@@ -132,7 +133,7 @@ class Canvas(QWidget):
             self.project["clips"]
         ):
 
-            end = start + clip["out"] - clip["in"]
+            end = start + clip_duration(clip)
 
             yield i, clip, start, end
 
@@ -685,37 +686,25 @@ class Canvas(QWidget):
         ):
             return
 
-        index = int(
-            bytes(
-                mime.data(
-                    "application/x-editor-media"
-                )
-            ).decode()
-        )
-
-        t = self.time_at(
-            event.position().x()
-        )
-
-        track = self.track_at(
-            event.position().y()
-        )
-
-        if (
-            event.position().y() < RULER_HEIGHT
-            or (
-                track
-                and track["type"] in (
-                    "overlay", "text"
-                )
-            )
-        ):
-
-            self.overlayDropped.emit(index, t)
-
+        try:
+            index=int(bytes(mime.data("application/x-editor-media")).decode())
+            media=self.project.get("media",[])
+            if not 0<=index<len(media): return
+        except (ValueError,TypeError):
+            return
+        # Allow dropping layers beyond the current end; the timeline grows.
+        t=max(0,round((event.position().x()-HEADER_WIDTH)*1000/self.pps))
+        track=self.track_at(event.position().y())
+        kind=media_kind(media[index])
+        if kind=="audio":
+            self.mediaDropped.emit(index,t)
+        elif kind in ("video","image"):
+            if event.position().y()<RULER_HEIGHT or (track and track["type"] in ("overlay","text")):
+                self.overlayDropped.emit(index,t)
+            else:
+                self.mediaDropped.emit(index,t)
         else:
-
-            self.mediaDropped.emit(index, t)
+            return
 
         event.acceptProposedAction()
 

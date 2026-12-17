@@ -7,6 +7,8 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from core.audio_tracks import set_track
+from core.editing import clip_speed
 
 
 SYNC_INTERVAL_MS = 50
@@ -150,28 +152,16 @@ class LayerAudio(QObject):
     def sync(self):
         e = self.engine
         t = int(e.t)
-        master_status = e.player.mediaStatus()
-        running = (
-            e.want_play
-            and not e.waiting
-            and not e.switching
-            and e.player.playbackState() == PlaybackState.PlayingState
-            and master_status not in (
-                MediaStatus.StalledMedia,
-                MediaStatus.LoadingMedia,
-                MediaStatus.InvalidMedia,
-                MediaStatus.NoMedia,
-                MediaStatus.EndOfMedia,
-            )
-        )
+        master_status = MediaStatus.LoadedMedia if e.static_mode else e.player.mediaStatus()
+        running=e.clock_running()
         # Keep currently relevant audio ready even when paused. Preload just
         # ahead of playback, not the entire project (important on low RAM).
         items = {}
         for track in e.project.get("tracks", []):
-            if track.get("type") != "audio" or track.get("muted"):
+            if track.get("type") not in ("audio","overlay") or track.get("muted") or (track.get("type")=="overlay" and track.get("hidden")):
                 continue
             for item in track.get("items", []):
-                if item.get("muted") or not item.get("path"):
+                if (item.get("muted",track.get("type")=="overlay") or not item.get("path") or (track.get("type")=="overlay" and item.get("media_type")!="video")):
                     continue
                 start = item["start"]
                 if t < start + item["duration"] and (
@@ -195,8 +185,18 @@ class LayerAudio(QObject):
                 self.players[uid] = AudioSlot(self, item["path"])
 
             slot = self.players[uid]
+            set_track(slot.player, item.get("audio_track", 0))
             active = item["start"] <= t
-            target = int(item.get("source_in", 0) + t - item["start"])
+            speed=clip_speed(item)
+            if abs(slot.player.playbackRate()-speed)>1e-6: slot.player.setPlaybackRate(speed)
+            target = int(item.get("source_in", 0) + (t-item["start"])*speed)
+            settings=item.get("audio",item.get("style",{}))
+            local=t-item["start"]
+            volume=max(0,float(settings.get("volume",100))/100)
+            for key,elapsed in (("fade_in",local),("fade_out",item["duration"]-local)):
+                span=float(settings.get(key,0))*1000
+                if span>0: volume*=max(0,min(1,elapsed/span))
+            slot.output.setVolume(min(1,e.audio.master*volume))
             slot.update(
                 max(0, target),
                 running and active,

@@ -2,3 +2,6 @@ PySide6
 opencv-python
 numpy
 imageio-ffmpeg
+Pillow
+opencv-python-headless
+rembg[cpu]

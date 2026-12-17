@@ -1,9 +1,9 @@
 from time import monotonic
 
 from PySide6.QtCore import Qt, QSizeF, QRectF, Signal
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QImage, QPixmap, QPainter
 from PySide6.QtMultimedia import QVideoFrame
-from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QFrame, QGraphicsItem
+from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QFrame, QGraphicsItem, QGraphicsPixmapItem
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
 from widgets.preview_filter import PreviewFilter, QUALITY, MappedFrame
@@ -37,8 +37,10 @@ class FilteredFrame(QGraphicsItem):
         width, height = self.rect.width(), self.rect.height()
         factor = min(width/image.width(), height/image.height())
         w, h = image.width()*factor, image.height()*factor
+        painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawImage(QRectF((width-w)/2, (height-h)/2, w, h), image)
+        painter.restore()
 
 
 class VideoSurface(QGraphicsView):
@@ -55,11 +57,14 @@ class VideoSurface(QGraphicsView):
         self.scene_obj.addItem(self.filtered)
         self.filtered.setZValue(1)
         self.video.setZValue(0)
+        self.still=QGraphicsPixmapItem()
+        self.still.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.scene_obj.addItem(self.still)
+        self.still.setZValue(0)
+        self.still.hide()
+        self.static_mode=False
         self.setBackgroundBrush(Qt.black)
         self.setCacheMode(QGraphicsView.CacheModeFlag.CacheNone)
-        # Smooth text edges in the preview (no jagged / fake-stroke look).
-        self.setRenderHints(QPainter.RenderHint.Antialiasing
-                            | QPainter.RenderHint.TextAntialiasing)
         # Video invalidates nearly the entire frame; one bounding rect avoids
         # expensive dirty-region bookkeeping for each overlay on top of it.
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
@@ -76,6 +81,7 @@ class VideoSurface(QGraphicsView):
         self._map_on_gui = False
         self._last_map = 0.
         self._waiting_for_frame = False
+        self._last_preview_request = None
         self.worker = PreviewFilter(self)
         self.worker.available.connect(self._filter_result, Qt.ConnectionType.QueuedConnection)
         self.video.videoSink().videoFrameChanged.connect(self._new_frame)
@@ -94,6 +100,47 @@ class VideoSurface(QGraphicsView):
         for item in (self.video, self.filtered):
             item.setTransformOriginPoint(w/2, h/2)
         self._transform()
+        self._position_still()
+        # A paused frame must be reprocessed when the panel grows.
+        self._refresh_resolution()
+
+    def _preview_dimensions(self):
+        viewport = self.viewport()
+        dpr = viewport.devicePixelRatioF()
+        zoom = max(0.01, abs(float(self.settings.get("scale", 100))) / 100.)
+        return (max(1, int(viewport.width() * dpr * zoom + .999)),
+                max(1, int(viewport.height() * dpr * zoom + .999)))
+
+    def _refresh_resolution(self):
+        if (self.preview_active and self._filter_enabled and
+                self._last_preview_request != self._preview_dimensions()):
+            self._submit_current()
+
+    def _position_still(self):
+        pm=self.still.pixmap()
+        if pm.isNull(): return
+        w,h=self.viewport().width(),self.viewport().height()
+        scale=min(w/pm.width(),h/pm.height())*self.settings.get("scale",100)/100
+        self.still.setTransformOriginPoint(pm.width()/2,pm.height()/2)
+        self.still.setScale(scale)
+        self.still.setRotation(self.settings.get("rotation",0))
+        self.still.setOpacity(self.settings.get("opacity",100)/100)
+        self.still.setPos((w-pm.width())/2+self.settings.get("x",0)*w/100,
+                          (h-pm.height())/2+self.settings.get("y",0)*h/100)
+
+    def set_static(self,path=None):
+        self.static_mode=True
+        self.invalidate_frames()
+        self.video.hide();self.filtered.hide()
+        self.still.setPixmap(QPixmap(path) if path else QPixmap())
+        self._position_still()
+        self.still.setVisible(bool(path) and not self.still.pixmap().isNull())
+
+    def clear_static(self):
+        self.static_mode=False
+        self.still.hide()
+        self.still.setPixmap(QPixmap())
+        self._show_native()
 
     def _transform(self):
         w, h = self.viewport().width(), self.viewport().height()
@@ -108,7 +155,9 @@ class VideoSurface(QGraphicsView):
         if settings != self.settings:
             self.settings = settings.copy()
             self._transform()
+            self._position_still()
         if adjustments is None or adjustments == self.adjustments:
+            self._refresh_resolution()
             return
         self.adjustments = adjustments.copy()
         enabled = any(value != 0 for value in adjustments.values())
@@ -123,11 +172,12 @@ class VideoSurface(QGraphicsView):
     def _show_native(self):
         self.filtered.hide()
         self.filtered.set_image(QImage())
-        self.video.show()
+        self.video.setVisible(not self.static_mode)
 
     def invalidate_frames(self, expect_new=False):
         """Discard results from old source/seeks, not from animated sliders."""
         self.generation += 1
+        self._last_preview_request = None
         self._waiting_for_frame = expect_new
         self.worker.discard_pending()
         self._reported_error = False
@@ -153,14 +203,14 @@ class VideoSurface(QGraphicsView):
         self._submit_current()
 
     def _new_frame(self, frame):
-        if not frame.isValid():
+        if self.static_mode or not frame.isValid():
             return
         self._waiting_for_frame = False
         if self.preview_active and self._filter_enabled:
             self._enqueue(frame)
 
     def _submit_current(self):
-        if self._waiting_for_frame or not self.preview_active or not self._filter_enabled:
+        if self.static_mode or self._waiting_for_frame or not self.preview_active or not self._filter_enabled:
             return
         frame = self.video.videoSink().videoFrame()
         if frame.isValid():
@@ -182,7 +232,9 @@ class VideoSurface(QGraphicsView):
                 return
         else:
             frame = QVideoFrame(frame)
-        self.worker.submit(frame, self.adjustments, self.quality, self.generation)
+        dimensions = self._preview_dimensions()
+        self._last_preview_request = dimensions
+        self.worker.submit(frame, self.adjustments, self.quality, self.generation, dimensions)
 
     def _filter_result(self):
         result = self.worker.take_result()
@@ -195,7 +247,7 @@ class VideoSurface(QGraphicsView):
             self._filtered_ready(generation, image)
 
     def _filtered_ready(self, generation, image):
-        if generation != self.generation or not self.preview_active or not self._filter_enabled:
+        if self.static_mode or generation != self.generation or not self.preview_active or not self._filter_enabled:
             return
         self.filtered.set_image(image)
         self.video.hide()

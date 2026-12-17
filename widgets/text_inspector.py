@@ -9,6 +9,10 @@ from PySide6.QtWidgets import (
 )
 
 
+from widgets.batch_controls import (MixedNumber, selection_targets, before_edit, mixed,
+                                   blocked, load_check, check_value, load_combo)
+
+
 class TextInspector(QWidget):
 
     changed = Signal()
@@ -21,9 +25,16 @@ class TextInspector(QWidget):
         self.items = []
         self.loading = False
         self.rows = {}
+        self.bindings = {}
         self.checks = {}
+        self.target_provider = None
+        self.before_change = None
 
         layout = QVBoxLayout(self)
+        self.selection_label = QLabel()
+        self.selection_label.setStyleSheet("color:#EBC451;")
+        layout.addWidget(self.selection_label)
+        self.selection_label.hide()
 
         self.tabs = QTabWidget()
 
@@ -55,8 +66,9 @@ class TextInspector(QWidget):
         self.basic_layout.addWidget(self.content)
         self.caption_animation = QComboBox()
         self.caption_animation.addItems(["highlight", "pop", "karaoke", "none"])
-        self.caption_animation.currentTextChanged.connect(lambda v: self.set_style("caption_animation", v))
-        self.basic_layout.addWidget(QLabel("Caption animation"))
+        self.caption_animation.currentTextChanged.connect(lambda v: self.set_style("caption_animation", v) if v else None)
+        self.caption_animation_label = QLabel("Caption animation")
+        self.basic_layout.addWidget(self.caption_animation_label)
         self.basic_layout.addWidget(self.caption_animation)
 
         self.basic_layout.addWidget(
@@ -70,6 +82,7 @@ class TextInspector(QWidget):
             self.set_style("font", font.family())
         )
 
+        self.font.activated.connect(lambda _i: self.set_style("font",self.font.currentFont().family()))
         self.basic_layout.addWidget(self.font)
 
         # Formatting
@@ -84,10 +97,7 @@ class TextInspector(QWidget):
 
             check = QCheckBox(name)
 
-            check.toggled.connect(
-                lambda value, k=key:
-                self.set_style(k, value)
-            )
+            check.stateChanged.connect(lambda state, k=key: self.set_check(k,state))
 
             self.checks[key] = check
 
@@ -114,6 +124,10 @@ class TextInspector(QWidget):
         self.basic_layout.addWidget(
             self.stroke_button
         )
+        self.active_color_button = QPushButton("Highlight Color")
+        self.active_color_button.clicked.connect(lambda: self.pick_color("active_color"))
+        self.basic_layout.addWidget(self.active_color_button)
+        self.active_color_button.hide()
 
         self.add_slider("Font Size", "size", 8, 300, 48)
         self.add_slider("Stroke", "stroke_width", 0, 20, 0)
@@ -181,10 +195,8 @@ class TextInspector(QWidget):
         self.animation_duration.setRange(100, 5000)
         self.animation_duration.setValue(500)
 
-        self.animation_duration.valueChanged.connect(
-            lambda value:
-            self.set_style("animation_duration", value)
-        )
+        self.animation_duration_binding = MixedNumber(self.animation_duration,
+            lambda value:self.set_style("animation_duration", value))
 
         animation_layout.addWidget(
             self.animation_duration
@@ -214,13 +226,7 @@ class TextInspector(QWidget):
         spin.setValue(default)
         spin.setFixedWidth(60)
 
-        slider.valueChanged.connect(spin.setValue)
-        spin.valueChanged.connect(slider.setValue)
-
-        spin.valueChanged.connect(
-            lambda value, k=key:
-            self.set_style(k, value)
-        )
+        self.bindings[key] = MixedNumber(spin,lambda value,k=key:self.set_style(k,value),slider)
 
         row.addWidget(title)
         row.addWidget(slider, 1)
@@ -230,107 +236,106 @@ class TextInspector(QWidget):
 
         self.rows[key] = (slider, spin, default)
 
+    def targets(self):
+        return selection_targets(self.item,self.items,self.target_provider)
+
+    @staticmethod
+    def style_value(item,key,default):
+        # Caption defaults differ from ordinary text in older projects.
+        if item.get("auto_caption"):
+            default = {"size":36,"stroke_width":3,"bold":True,"y":65,
+                       "active_color":"#FFE135"}.get(key,default)
+        return item.get("style",{}).get(key,default)
+
     def select_text(self, item, items=None):
-
         from PySide6.QtGui import QFont
-
         self.loading = True
-
         self.item = item
-        self.items = items or [item]
+        self.items = selection_targets(item,items or [item])
+        self.selection_label.setText(f"{len(self.items)} text clips selected")
+        self.selection_label.setVisible(len(self.items)>1)
         self.content.setReadOnly(len(self.items)>1)
-
-        style = item.setdefault("style", {})
-
-        self.content.setPlainText(
-            item.get("text", "Default Text")
-        )
-
-        self.font.setCurrentFont(
-            QFont(style.get("font", "Arial"))
-        )
-
+        self.content.setToolTip("Text content stays independent in a multi-selection." if len(self.items)>1 else "")
+        self.content.setPlainText(item.get("text", "Default Text"))
+        self.font.setCurrentFont(QFont(self.style_value(item,"font","Arial")))
+        fonts=[self.style_value(i,"font","Arial") for i in self.items]
+        self.font.setToolTip("Mixed fonts — select a font to apply it to all selected text." if mixed(fonts) else "")
         for key, check in self.checks.items():
-
-            check.setChecked(
-                style.get(key, False)
-            )
-
-        for key, (slider, spin, default) in self.rows.items():
-
-            value = int(style.get(key, default))
-
-            slider.setValue(value)
-            spin.setValue(value)
-
+            load_check(check,[self.style_value(i,key,False) for i in self.items])
+        for key, (_,_,default) in self.rows.items():
+            self.bindings[key].load([int(self.style_value(i,key,default)) for i in self.items])
         for key, combo in self.animations.items():
-
-            combo.setCurrentText(
-                style.get(key, "None")
-            )
-
-        self.animation_duration.setValue(
-            style.get("animation_duration", 500)
-        )
-
-        self.caption_animation.setCurrentText(style.get("caption_animation", "highlight"))
-        self.caption_animation.setVisible(any(i.get("auto_caption") for i in self.items))
+            load_combo(combo,[self.style_value(i,key,"None") for i in self.items])
+        self.animation_duration_binding.load([self.style_value(i,"animation_duration",500) for i in self.items])
+        captions=[i for i in self.items if i.get("auto_caption")]
+        load_combo(self.caption_animation,[self.style_value(i,"caption_animation","highlight") for i in captions])
+        self.caption_animation.setVisible(bool(captions))
+        self.caption_animation_label.setVisible(bool(captions))
+        self.active_color_button.setVisible(bool(captions))
         self.update_colors()
-
         self.loading = False
 
     def update_text(self):
-
-        if self.loading or self.item is None:
+        targets=self.targets()
+        if self.loading or len(targets)!=1:
             return
-
-        text = self.content.toPlainText()
-
-        self.item["text"] = text
-        self.item["name"] = text
-        if self.item.get("auto_caption"):
-            self.item["words"] = [{"text": text, "start": 0, "end": self.item["duration"]}]
-
+        item=targets[0]
+        text=self.content.toPlainText()
+        if item.get("text")==text:
+            return
+        before_edit(self,"content",targets)
+        item["text"]=text
+        item["name"]=text
+        if item.get("auto_caption"):
+            item["words"]=[{"text":text,"start":0,"end":item["duration"]}]
         self.changed.emit()
 
-    def set_style(self, key, value):
-
-        if self.loading or self.item is None:
+    def set_check(self,key,state):
+        if self.loading:
             return
+        value=check_value(state)
+        if value is not None:
+            self.set_style(key,value)
+            load_check(self.checks[key],[value])
 
-        for item in self.items:
-            item.setdefault("style", {})[key] = value
-
+    def set_style(self, key, value):
+        if self.loading:
+            return
+        targets=self.targets()
+        if key in ("caption_animation","active_color"):
+            targets=[i for i in targets if i.get("auto_caption")]
+        if not targets or all(i.get("style",{}).get(key)==value for i in targets):
+            return
+        before_edit(self,key,targets)
+        for item in targets:
+            item.setdefault("style",{})[key]=value
+        if key in ("color","stroke_color","active_color"):
+            self.update_colors()
+        if key=="font":
+            self.font.setToolTip("")
         self.changed.emit()
 
     def pick_color(self, key):
-
-        if self.item is None:
+        targets=self.targets()
+        if key=="active_color":
+            targets=[i for i in targets if i.get("auto_caption")]
+        if not targets:
             return
-
-        style = self.item["style"]
-
-        color = QColorDialog.getColor(
-            QColor(style.get(key, "#FFFFFF")),
-            self
-        )
-
+        color = QColorDialog.getColor(QColor(self.style_value(targets[0],key,"#FFFFFF")),self)
         if color.isValid():
-
-            self.set_style(key, color.name())
-            self.update_colors()
+            self.set_style(key,color.name())
 
     def update_colors(self):
-
-        if self.item is None:
+        targets=self.targets()
+        if not targets:
             return
-
-        style = self.item["style"]
-
-        self.color_button.setStyleSheet(
-            f"border: 2px solid {style.get('color', '#FFFFFF')};"
-        )
-
-        self.stroke_button.setStyleSheet(
-            f"border: 2px solid {style.get('stroke_color', '#000000')};"
-        )
+        for key,button,label,default in (
+            ("color",self.color_button,"Text Color","#FFFFFF"),
+            ("stroke_color",self.stroke_button,"Stroke Color","#000000"),
+            ("active_color",self.active_color_button,"Highlight Color","#FFE135")):
+            items=[i for i in targets if i.get("auto_caption")] if key=="active_color" else targets
+            if not items:
+                continue
+            values=[self.style_value(i,key,default) for i in items]
+            button.setText(label+(" (Mixed)" if mixed(values) else ""))
+            button.setStyleSheet("border: 2px solid #888888;" if mixed(values) else f"border: 2px solid {values[0]};")

@@ -72,6 +72,9 @@ def ensure_tracks(project):
             "items": []
         }]
 
+    for track in audio:
+        track.setdefault("items", [])
+
     for track in layers:
         if track["type"] == "text":
             normalize_text_track(track)
@@ -146,7 +149,7 @@ def add_item(project, kind, start, length, **data):
     start = max(0, int(start))
     length = max(100, int(length))
 
-    track = add_track(project, kind)
+    track = find_free_track(project, kind, start, length)
 
     item = {
         **data,

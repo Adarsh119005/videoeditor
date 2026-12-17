@@ -3,9 +3,7 @@ from PySide6.QtGui import (
     QFont, QColor, QPen, QPainterPath
 )
 
-from PySide6.QtWidgets import QGraphicsItem
-
-from widgets.outlined_item import OutlinedPathItem
+from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem
 
 from core.text import active_texts
 from core.tracks import ensure_tracks
@@ -60,7 +58,7 @@ class TextOverlay:
 
             if item_id not in self.items:
 
-                graphics = OutlinedPathItem()
+                graphics = QGraphicsPathItem()
 
                 self.scene.addItem(graphics)
 

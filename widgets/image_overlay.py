@@ -3,14 +3,16 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QGraphicsPixmapItem
 
 from core.overlays import active_overlays
+from core.background import resolved_overlay
 from core.tracks import ensure_tracks
 
 
 class ImageOverlay:
 
-    def __init__(self, surface):
+    def __init__(self, surface, video_provider=None):
 
         self.surface = surface
+        self.video_provider=video_provider
         self.scene = surface.scene_obj
 
         self.items = {}
@@ -21,7 +23,7 @@ class ImageOverlay:
 
         overlays = [
             item for item in (active_overlays(project, time) if active is None else active)
-            if item.get("media_type") == "image"
+            if item.get("media_type") == "image" or (self.video_provider is not None and item.get("media_type")=="video")
         ]
 
         active_ids = {
@@ -48,20 +50,24 @@ class ImageOverlay:
         for item in overlays:
 
             item_id = item["id"]
-            path = item["path"]
+            path = resolved_overlay(item)
             style = item.get("style", {})
 
-            # Load image only once
-            if path not in self.cache:
-
-                pixmap = QPixmap(path)
-
-                if pixmap.isNull():
-                    continue
-
-                self.cache[path] = pixmap
-
-            pixmap = self.cache[path]
+            if item.get("media_type")=="video":
+                pixmap=self.video_provider(item,time)
+                if pixmap is None or pixmap.isNull(): continue
+            else:
+                # Load image only once.
+                if path not in self.cache:
+                    pixmap=QPixmap(path)
+                    if pixmap.isNull(): continue
+                    self.cache[path]=pixmap
+                    if len(self.cache)>16:
+                        active_paths={resolved_overlay(x) for x in overlays}
+                        for old in list(self.cache):
+                            if len(self.cache)<=16:break
+                            if old not in active_paths:self.cache.pop(old,None)
+                pixmap=self.cache[path]
 
             if item_id not in self.items:
 
@@ -76,7 +82,7 @@ class ImageOverlay:
                 self.items[item_id] = graphics
 
             graphics = self.items[item_id]
-            state = (width, height, path, tuple(sorted(style.items())), order.get(item.get("track"),0))
+            state = (width, height, path, pixmap.cacheKey(), tuple(sorted(style.items())), order.get(item.get("track"),0))
             if self.visual.get(item_id) == state:
                 continue
             self.visual[item_id] = state

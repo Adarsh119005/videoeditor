@@ -9,10 +9,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QPushButton,
     QStackedWidget, QTabWidget,
     QScrollArea, QFrame,
-    QSizePolicy
+    QSizePolicy, QComboBox
 )
 
+from core.audio_tracks import list_tracks
 from core.editing import duration
+from core.media import media_kind
+from core.keyframes import get_keyframes
+from widgets.batch_controls import MixedNumber, selection_targets, before_edit, mixed, blocked
 
 from core.adjustments import (
     ensure_settings,
@@ -57,39 +61,30 @@ class SliderRow(QWidget):
 
         layout.addWidget(self.slider)
 
-        self.slider.valueChanged.connect(
-            self.number.setValue
-        )
-
-        self.number.valueChanged.connect(
-            self.slider.setValue
-        )
-
-        self.slider.valueChanged.connect(
-            self.changed.emit
-        )
+        self.binding = MixedNumber(self.number, self.changed.emit, self.slider)
 
     def set_value(self, value):
+        self.binding.load([int(value)])
 
-        self.slider.blockSignals(True)
-        self.number.blockSignals(True)
-
-        self.slider.setValue(int(value))
-        self.number.setValue(int(value))
-
-        self.slider.blockSignals(False)
-        self.number.blockSignals(False)
+    def set_values(self, values):
+        self.binding.load([int(v) for v in values])
 
 
 class Inspector(QWidget):
 
     changed = Signal(str, str, object)
 
-    def __init__(self, project):
+    def __init__(self, project, bg_controller=None):
         super().__init__()
 
         self.project = project
+        self.bg_controller = bg_controller
+        self.bg_panel = None
         self.clip = None
+        self.clips = []
+        self.target_provider = None
+        self.before_change = None
+        self.loading = False
         self.rows = {}
 
         self.setMinimumWidth(245)
@@ -117,6 +112,9 @@ class Inspector(QWidget):
 
         # Clip inspector
         self.tabs = QTabWidget()
+        self.selection_label = QLabel()
+        self.selection_label.setStyleSheet("color: #EBC451; padding: 3px;")
+        layout.insertWidget(0, self.selection_label)
         self.stack.addWidget(self.tabs)
 
         self.build_video()
@@ -205,6 +203,11 @@ class Inspector(QWidget):
             "Opacity", 0, 100, 100
         )
 
+        if self.bg_controller is not None:
+            from widgets.background_remover import BackgroundPanel
+            self.bg_panel = BackgroundPanel(self.bg_controller)
+            layout.addWidget(self.bg_panel)
+
         layout.addStretch()
 
     # ---------------- AUDIO ----------------
@@ -212,6 +215,11 @@ class Inspector(QWidget):
     def build_audio(self):
 
         layout = self.create_tab("Audio")
+
+        layout.addWidget(QLabel("Audio track"))
+        self.track_box = QComboBox()
+        self.track_box.activated.connect(self.update_track)
+        layout.addWidget(self.track_box)
 
         self.add_slider(
             layout, "audio", "volume",
@@ -230,6 +238,23 @@ class Inspector(QWidget):
 
         layout.addStretch()
 
+    def targets(self):
+        return selection_targets(self.clip, self.clips, self.target_provider)
+
+    def update_track(self, index):
+        targets = self.targets()
+        if self.loading or not targets or index < 0:
+            return
+        # Track numbers/languages can differ between different media sources.
+        if len({c.get("path") for c in targets}) != 1:
+            return
+        if all(c.get("audio_track", 0) == index for c in targets):
+            return
+        before_edit(self, "audio.track", targets)
+        for clip in targets:
+            clip["audio_track"] = index
+        self.changed.emit("audio", "track", index)
+
     # ---------------- SPEED ----------------
 
     def build_speed(self):
@@ -242,29 +267,33 @@ class Inspector(QWidget):
         self.speed_slider = QSlider(Qt.Horizontal)
         self.speed_slider.setRange(25, 400)
         self.speed_slider.setValue(100)
+        self.speed_slider.setTracking(False)
 
         layout.addWidget(self.speed_slider)
 
-        self.speed_slider.valueChanged.connect(
-            self.update_speed
-        )
+        self.speed_slider.valueChanged.connect(self.update_speed)
+        self.speed_slider.sliderReleased.connect(self.commit_mixed_speed)
+        self.speed_mixed = False
 
         layout.addStretch()
 
+    def commit_mixed_speed(self):
+        if self.speed_mixed:
+            self.update_speed(self.speed_slider.value())
+
     def update_speed(self, value):
-
         speed = value / 100
-
-        self.speed_label.setText(f"{speed:.2f}x")
-
-        if self.clip is None:
+        targets = [c for c in self.targets() if media_kind(c) != "image"]
+        if self.loading or not targets:
             return
-
-        self.clip["speed"] = speed
-
-        self.changed.emit(
-            "speed", "speed", speed
-        )
+        self.speed_mixed = False
+        self.speed_label.setText(f"{speed:.2f}x")
+        if all(c.get("speed", 1.0) == speed for c in targets):
+            return
+        before_edit(self, "speed", targets)
+        for clip in targets:
+            clip["speed"] = speed
+        self.changed.emit("speed", "speed", speed)
 
     # ---------------- ADJUSTMENTS ----------------
 
@@ -318,6 +347,10 @@ class Inspector(QWidget):
         from core.editing import duration
 
         self.clip = None
+        self.clips = []
+        self.selection_label.hide()
+        if self.bg_panel is not None:
+            self.bg_panel.select(None)
 
         while self.details_layout.count():
 
@@ -429,70 +462,74 @@ class Inspector(QWidget):
 
     # ---------------- SELECT CLIP ----------------
 
-    def select_clip(self, clip_id):
-
-        clip = next(
-            (
-                c for c in self.project["clips"]
-                if c["id"] == clip_id
-            ),
-            None
-        )
-
+    def select_clip(self, clip_id, clips=None):
+        clip = next((c for c in self.project["clips"] if c["id"] == clip_id), None)
         if clip is None:
             self.show_project()
             return
 
+        self.loading = True
         self.clip = ensure_settings(clip)
+        self.clips = selection_targets(self.clip, clips or [clip])
+        for item in self.clips:
+            ensure_settings(item)
+        count = len(self.clips)
+        self.selection_label.setText(f"{count} clips selected")
+        self.selection_label.setVisible(count > 1)
+        if self.bg_panel is not None:
+            self.bg_panel.select(self.clip if count == 1 else None)
 
         for (group, key), row in self.rows.items():
+            row.set_values([c[group][key] for c in self.clips])
 
-            row.set_value(
-                self.clip[group][key]
-            )
+        same_source = len({c.get("path") for c in self.clips}) == 1
+        tracks = list_tracks(self.clip["path"]) if same_source else []
+        with blocked(self.track_box):
+            self.track_box.clear()
+            self.track_box.addItems(tracks or ["No audio" if same_source else "Select one media source"])
+            indices = [c.get("audio_track", 0) for c in self.clips]
+            self.track_box.setPlaceholderText("Mixed")
+            self.track_box.setCurrentIndex(-1 if same_source and mixed(indices) else min(indices[0], max(0, len(tracks)-1)))
+        self.track_box.setEnabled(same_source and len(tracks)>1)
+        self.track_box.setToolTip("" if same_source else "Audio streams depend on the file. Select clips from one source.")
 
-        speed = self.clip["speed"]
-
-        self.speed_slider.blockSignals(True)
-
-        self.speed_slider.setValue(
-            int(speed * 100)
-        )
-
-        self.speed_label.setText(f"{speed:.2f}x")
-
-        self.speed_slider.blockSignals(False)
-
+        speeds = [c.get("speed", 1.0) for c in self.clips if media_kind(c)!="image"]
+        self.speed_slider.setEnabled(bool(speeds))
+        self.speed_mixed = mixed(speeds)
+        with blocked(self.speed_slider):
+            self.speed_slider.setValue(round((speeds[0] if speeds else 1.0)*100))
+        self.speed_label.setText("Mixed speeds" if self.speed_mixed else (f"{speeds[0]:.2f}x" if speeds else "Still image — no speed"))
         self.stack.setCurrentWidget(self.tabs)
-
-    # ---------------- UPDATE ----------------
+        self.loading = False
 
     def update_value(self, group, key, value):
-
-        if self.clip is None:
+        targets = self.targets()
+        if self.loading or not targets:
             return
-
-        self.clip[group][key] = value
-
+        batch = len(targets)>1
+        # A batch absolute value applies throughout each clip. Keep keyframe
+        # times and other animated properties; only this property's values change.
+        changed = any(c.get(group, {}).get(key) != value or
+                      (group in ("video","adjustments") and
+                       bool(get_keyframes(c,group,key))) for c in targets)
+        if not changed:
+            return
+        before_edit(self, f"{group}.{key}", targets)
+        for clip in targets:
+            ensure_settings(clip)[group][key] = value
+            if batch and group in ("video","adjustments"):
+                for frame in get_keyframes(clip,group,key):
+                    frame["value"] = value
         self.changed.emit(group, key, value)
 
-    # ---------------- RESET ----------------
-
     def reset_adjustments(self):
-
-        if self.clip is None:
+        targets = self.targets()
+        if self.loading or not targets:
             return
-
-        self.clip["adjustments"] = (
-            DEFAULT_ADJUSTMENTS.copy()
-        )
-
+        before_edit(self, "adjustments.reset", targets)
+        for clip in targets:
+            clip["adjustments"] = DEFAULT_ADJUSTMENTS.copy()
+            clip.get("keyframes", {}).pop("adjustments", None)
         for key, value in DEFAULT_ADJUSTMENTS.items():
-
-            self.rows[
-                ("adjustments", key)
-            ].set_value(value)
-
-        self.changed.emit(
-            "adjustments", "reset", 0
-        )
+            self.rows[("adjustments",key)].set_value(value)
+        self.changed.emit("adjustments", "reset", 0)

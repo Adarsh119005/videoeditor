@@ -324,7 +324,7 @@ class EditorWindow(QMainWindow):
             self.inspector_changed
         )
         bottom=QWidget();bl=QVBoxLayout(bottom);vertical.addWidget(bottom);
-        vertical.setSizes([420, 300])
+        vertical.setSizes([380, 360])
 
         vertical.setHandleWidth(7)
 
@@ -406,12 +406,26 @@ class EditorWindow(QMainWindow):
         self.timeline.overlayDropped.connect(
             self.drop_overlay
         )
+        self.timeline.trackMuteRequested.connect(self.toggle_track_mute)
         self.timeline.seekRequested.connect(lambda t:self.engine.seek(t,False));self.timeline.editRequested.connect(self.timeline_edit);self.timeline.mediaDropped.connect(self.drop_media)
         self.zoom_slider = zoom
         self.setup_edit_shortcuts()
         self.engine.changed.connect(self.on_time);self.engine.error.connect(lambda s:self.saved.setText('Playback: '+s))
         self.refresh_library();self.engine.seek(int(project.get('playhead',0)*1000),False)
         self.timer=QTimer(self);self.timer.setInterval(AUTOSAVE_INTERVAL);self.timer.timeout.connect(self.save);self.timer.start()
+    def toggle_track_mute(self, track_id):
+        # Clicking a track header is independent of clip selection/playhead.
+        track = next((t for t in ensure_tracks(self.project) if t.get("id") == track_id), None)
+        if track is None or track.get("type") not in ("video", "audio", "overlay"):
+            return
+        self.checkpoint()
+        track["muted"] = not bool(track.get("muted"))
+        self.engine.refresh_track_mute()
+        self.layer_audio.sync()
+        self.timeline.refresh()
+        self.saved.setText("Unsaved changes")
+        self.save()
+
     def icon_button(self,name,tooltip,callback):
         b=QPushButton();b.setObjectName('iconButton');b.setIcon(get_icon(name));b.setIconSize(QSize(18,18));b.setFixedSize(32,32);b.setToolTip(tooltip);b.clicked.connect(callback);return b
     def update_play_icon(self,state):
@@ -1698,5 +1712,5 @@ class EditorWindow(QMainWindow):
             return
         self.engine.pause();self.project['name']=self.name.text().strip() or self.project['name']
         if not self.save():event.ignore();QMessageBox.warning(self,'Save failed','Could not save project');return
-        self.video_overlays.stop();self.layer_audio.stop();self.text_timer.stop();self.timer.stop();self.current=None;self.queue.clear();self.probe.stop();self.engine.stop();event.accept()
+        self.video_overlays.stop();self.layer_audio.stop();self.text_timer.stop();self.timer.stop();self.current=None;self.queue.clear();self.probe.stop();self.timeline.canvas.media_cache.close();self.engine.stop();event.accept()
         if not self._closing:self._closing=True;self.returnHome.emit()

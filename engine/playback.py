@@ -13,6 +13,7 @@ def resolved_clip(clip):
 from widgets.video_surface import VideoSurface
 from core.keyframes import evaluate_group
 from core.audio_tracks import set_track
+from core.tracks import main_clip_audio_muted
 
 # Clip khatam hone se itne ms pehle next clip standby player me preload hoga
 PRELOAD_MS = 1000
@@ -306,14 +307,23 @@ class Playback(QObject):
           slot.player.setPlaybackRate(clip_speed(clip))
       slot.audio.setMuted(
           self.static_mode or slot is not self.active
-          or bool(clip.get("audio_extracted"))
-          or bool(clip.get("muted"))
+          or main_clip_audio_muted(self.project, clip)
       )
       self.apply_audio_volume(clip,local_time,slot)
       slot.widget.apply_settings(
           video_settings,
           adjustments
       )
+    def refresh_track_mute(self):
+        """Update sound immediately without pausing, seeking or reloading video."""
+        clips = self.project.get("clips", [])
+        muted = (self.static_mode or self.waiting or self.index is None
+                 or not 0 <= self.index < len(clips))
+        if not muted:
+            muted = main_clip_audio_muted(self.project, clips[self.index])
+        self.active.audio.setMuted(bool(muted))
+        self.standby.audio.setMuted(True)
+
     def apply_audio_volume(self,clip,local_time,slot=None):
         slot=slot or self.active
         settings=clip.get("audio",{})
@@ -440,7 +450,7 @@ class Playback(QObject):
             # Same file (split clips) -> setSource nahi, flash nahi
 
             act.audio.setMuted(
-                bool(c.get("audio_extracted")) or bool(c.get("muted"))
+                main_clip_audio_muted(self.project, c)
             )
             if act.pending is not None:
                 act.pending = target

@@ -2,7 +2,9 @@ from PySide6.QtWidgets import (
     QWidget,
     QScrollArea,
     QSizePolicy,
-    QFrame
+    QFrame,
+    QToolButton,
+    QStyle
 )
 
 from PySide6.QtCore import (
@@ -21,7 +23,8 @@ from PySide6.QtGui import (
     QPolygonF
 )
 
-from core.editing import duration,clip_duration
+from core.editing import duration,clip_duration,clip_speed
+from widgets.timeline_media import TimelineMedia, WAVE_BIN_MS, WAVE_CHUNK_MS
 from core.media import media_kind
 from core.keyframes import keyframe_times
 from core.tracks import (
@@ -30,9 +33,11 @@ from core.tracks import (
 )
 
 
-HEADER_WIDTH = 80
+HEADER_WIDTH = 116
 RULER_HEIGHT = 32
-TRACK_HEIGHT = 56
+TRACK_HEIGHT = 64
+THUMB_TILE = 64
+TITLE_HEIGHT = 16
 
 
 class Canvas(QWidget):
@@ -45,6 +50,7 @@ class Canvas(QWidget):
     selected = Signal(str)
     layerSelected = Signal(str)
     layerEdited = Signal(object)
+    trackMuteRequested = Signal(str)
 
     def __init__(self, project):
 
@@ -59,6 +65,12 @@ class Canvas(QWidget):
         self.marquee = None
         self.split_mode = False
         self.drag = None
+        self.drag_pos = None
+        self.drag_origin = None
+        self.media_cache = TimelineMedia(self)
+        self.media_cache.updated.connect(self.update, Qt.ConnectionType.QueuedConnection)
+        cache = self.media_cache
+        self.destroyed.connect(lambda *_: cache.close())
 
         self.setMinimumHeight(150)
         self.setAcceptDrops(True)
@@ -181,7 +193,8 @@ class Canvas(QWidget):
         for index, track in enumerate(tracks):
 
             y = self.track_y(index)
-
+            if y+TRACK_HEIGHT<r.top() or y>r.bottom():
+                continue
             self.draw_track(p, track, y)
 
             if track["type"] == "video":
@@ -217,32 +230,64 @@ class Canvas(QWidget):
             p.setBrush(QColor(235,196,81,40))
             p.drawRect(QRectF(*self.marquee).normalized())
 
-        # Drag indicator
-        if self.drag and self.drag[0] != "seek":
-
-            x = int(self.drag[-1])
-
-            p.setPen(
-                QPen(QColor("#FFFFFF"), 2)
-            )
-
-            p.drawLine(
-                x,
-                RULER_HEIGHT,
-                x,
-                self.height()
-            )
-
         # Playhead
         x = int(self.x(self.t))
+        p.setPen(QPen(QColor("#EBC451"), 2))
+        p.drawLine(x, 18, x, self.height())
+        # Draw the raised card last so it floats above neighboring clips.
+        self.draw_drag(p, r)
 
-        p.setPen(
-            QPen(QColor("#EBC451"), 2)
-        )
+    def moving_entry(self):
+        if not self.drag or self.drag[0] not in ("move", "layer_move") or not self.drag_pos or not self.drag_origin:
+            return None
+        if abs(self.drag_pos.x()-self.drag_origin.x()) + abs(self.drag_pos.y()-self.drag_origin.y()) < 4:
+            return None
+        return next((e for e in self.entries()
+                     if e[4] == self.drag[1] and
+                     (isinstance(e[4], int) == (self.drag[0] == "move"))), None)
 
-        p.drawLine(
-            x, 18, x, self.height()
-        )
+    def draw_drag(self, p, visible_rect):
+        if not self.drag or self.drag[0] == "seek":
+            return
+        entry = self.moving_entry()
+        if not entry:
+            if self.drag[0].endswith(("left", "right")):
+                x = int(self.drag[-1])
+                p.setPen(QPen(QColor("#EBC451"), 2))
+                p.drawLine(x, RULER_HEIGHT, x, self.height())
+            return
+        item, start, end, row, ident = entry
+        kind = self.tracks()[row]["type"]
+        # Highlight the actual drop target. The main track still uses the
+        # original ripple/insert model; layers retain their free-time moves.
+        if isinstance(ident, int):
+            t = self.time_at(self.drag_pos.x())
+            marker = self.total_duration()
+            main_end = 0
+            for _, _, a, b in self.clips():
+                main_end = b
+                if t < (a+b)/2:
+                    marker = a
+                    break
+            else:
+                marker = main_end
+        else:
+            marker = max(0, start + round((self.drag_pos.x()-self.drag_origin.x())*1000/self.pps))
+        y = self.track_y(row)
+        mx = int(self.x(marker))
+        p.setPen(QPen(QColor("#EBC451"), 3))
+        p.drawLine(mx, y+1, mx, y+TRACK_HEIGHT-8)
+        p.setBrush(QColor("#EBC451")); p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(mx-5,y+2),QPointF(mx+5,y+2),QPointF(mx,y+8)]))
+
+        width = max(76., min(244., self.x(end)-self.x(start)))
+        ratio = min(1., max(0., (self.drag_origin.x()-self.x(start))/max(1.,self.x(end)-self.x(start))))
+        rect = QRectF(max(HEADER_WIDTH, self.drag_pos.x()-width*ratio),
+                      max(2., self.drag_pos.y()-18.), width, TRACK_HEIGHT-10)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0,0,0,135))
+        p.drawRoundedRect(rect.adjusted(3,4,4,5), 5, 5)
+        self.draw_clip(p, visible_rect, item, start, end, y, kind, rect_override=rect, ghost=True)
 
     def draw_ruler(self, p, r):
 
@@ -288,169 +333,161 @@ class Canvas(QWidget):
             p.drawLine(x, 19, x, 27)
 
     def draw_track(self, p, track, y):
+        p.fillRect(QRectF(0, y, self.width(), TRACK_HEIGHT - 6), QColor("#202020"))
+        self.draw_header(p, track, y)
 
-        p.fillRect(
-            QRectF(
-                0,
-                y,
-                self.width(),
-                TRACK_HEIGHT - 6
-            ),
-            QColor("#202020")
-        )
+    @staticmethod
+    def draw_header(p, track, y):
+        p.fillRect(QRectF(0, y, HEADER_WIDTH, TRACK_HEIGHT - 6), QColor("#252525"))
+        p.setPen(QColor("#383838"))
+        p.drawLine(HEADER_WIDTH-1, int(y), HEADER_WIDTH-1, int(y+TRACK_HEIGHT-6))
+        muted = track.get("muted") and track.get("type") != "text"
+        p.setPen(QColor("#EBC451" if muted else "#BBBBBB"))
+        label = track.get("name", "").replace("OVERLAY", "OV").replace("TEXT", "TXT")
+        label = p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, HEADER_WIDTH-38)
+        p.drawText(QRectF(8, y+2, HEADER_WIDTH-38, TRACK_HEIGHT-10), Qt.AlignVCenter, label)
 
-        p.fillRect(
-            QRectF(
-                0,
-                y,
-                HEADER_WIDTH,
-                TRACK_HEIGHT - 6
-            ),
-            QColor("#252525")
-        )
-
-        label = track["name"]
-
-        label = label.replace("OVERLAY", "OV")
-        label = label.replace("TEXT", "TXT")
-
-        p.setPen(QColor("#AAAAAA"))
-
-        p.drawText(
-            8,
-            y + 28,
-            label
-        )
-
-    def draw_clip(
-        self,
-        p,
-        visible_rect,
-        clip,
-        start,
-        end,
-        y,
-        kind
-    ):
-
-        rect = QRectF(
-            self.x(start),
-            y + 2,
-            max(
-                1,
-                self.x(end) - self.x(start)
-            ),
-            TRACK_HEIGHT - 10
-        )
-
-        if not rect.intersects(
-            QRectF(visible_rect)
-        ):
+    def draw_filmstrip(self, p, rect, visible, clip, start, end, kind, ghost=False):
+        path = clip.get("path")
+        if not path or rect.width() < 9:
             return
-
-        selected = (
-            clip["id"] in self.selected_ids
-        )
-
-        color = TRACK_COLORS.get(
-            kind,
-            "#554626"
-        )
-
-        border = (
-            "#EBC451"
-            if selected
-            else QColor(color).lighter(150)
-        )
-
-        p.setBrush(QColor(color))
-
-        p.setPen(
-            QPen(
-                QColor(border),
-                2 if selected else 1
-            )
-        )
-
-        p.drawRoundedRect(rect, 3, 3)
-        if selected:
-
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#EBC451"))
-
-            # Left resize handle
-            p.drawRoundedRect(
-                QRectF(
-                    rect.left(),
-                    rect.top(),
-                    5,
-                    rect.height()
-                ),
-                2,
-                2
-            )
-
-            # Right resize handle
-            p.drawRoundedRect(
-                QRectF(
-                    rect.right() - 5,
-                    rect.top(),
-                    5,
-                    rect.height()
-                ),
-                2,
-                2
-            )
-
-        p.save()
-        p.setClipRect(rect)
-
-        p.setPen(QColor("#F1DDA0"))
-
-        name = clip.get(
-            "name",
-            "Untitled"
-        )
-
-        if kind == "text":
-
-            name = "T  " + clip.get(
-                "text",
-                name
-            )
-
-        p.drawText(
-            rect.adjusted(7, 0, -7, -12),
-            Qt.AlignVCenter,
-            name
-        )
-
-        # Existing keyframes
-        p.setPen(
-            QPen(QColor("#171717"), 1)
-        )
-
-        p.setBrush(QColor("#EBC451"))
-
-        for local_time in keyframe_times(clip):
-
-            if not 0 <= local_time < end - start:
+        still = media_kind(clip) == "image"
+        source_in = float(clip.get("in", clip.get("source_in", 0)))
+        speed = clip_speed(clip)
+        source_out = float(clip.get("out", source_in + (end-start)*speed))
+        first = max(0, int((visible.left()-rect.left())//THUMB_TILE))
+        last = min(int((rect.width()-0.001)//THUMB_TILE), int((visible.right()-rect.left())//THUMB_TILE))
+        if last < first:
+            return
+        p.fillRect(rect, QColor("#151515"))
+        for tile in range(first, last+1):
+            left = rect.left()+tile*THUMB_TILE
+            tile_w = min(float(THUMB_TILE), rect.right()-left)
+            if tile_w <= 0:
                 continue
+            fraction = (tile*THUMB_TILE+tile_w/2)/max(1.,rect.width())
+            at = source_in + fraction*(source_out-source_in)
+            # Quantization reuses neighboring source frames when zooming.
+            at = int(max(source_in, min(source_out-1, int(at//250)*250)))
+            image = self.media_cache.thumbnail(path, at, still, nearest=ghost)
+            target = QRectF(left, rect.top(), tile_w, rect.height())
+            if image is not None and not image.isNull():
+                # Fill each cell with actual frame pixels, keeping aspect ratio.
+                scale = max(tile_w/image.width(), rect.height()/image.height())
+                sw, sh = tile_w/scale, rect.height()/scale
+                src = QRectF((image.width()-sw)/2,(image.height()-sh)/2,sw,sh)
+                p.drawImage(target, image, src)
+            else:
+                p.fillRect(target, QColor("#2A2A2A"))
+                p.setPen(QColor("#343434"))
+                p.drawLine(int(left),int(rect.bottom()),int(left+tile_w),int(rect.top()))
+            if tile:
+                p.setPen(QColor(0,0,0,100))
+                p.drawLine(int(left),int(rect.top()),int(left),int(rect.bottom()))
 
-            kx = self.x(start + local_time)
-            ky = y + 38
-            size = 5
+    def draw_waveform(self, p, rect, visible, clip, start, end, muted):
+        if not clip.get("path") or rect.width() < 4:
+            return
+        src = max(0.,float(clip.get("source_in", clip.get("in", 0))))
+        span = max(1.,(end-start)*clip_speed(clip))
+        # Request each visible source chunk once, then paint real peak bins.
+        left = max(rect.left(), visible.left())
+        right = min(rect.right(), visible.right()+1)
+        if right <= left:
+            return
+        per_px = span/max(1.,rect.width())
+        a = src + (left-rect.left())*per_px
+        b = src + (right-rect.left())*per_px
+        first, last = int(a//WAVE_CHUNK_MS), int(max(a,b-.001)//WAVE_CHUNK_MS)
+        data = {n:self.media_cache.wave(clip["path"], clip.get("audio_track",0), n)
+                for n in range(first,last+1)}
+        center = rect.top()+rect.height()/2
+        p.setPen(QPen(QColor("#718B7F" if muted else "#8FD4B4"),1))
+        for x in range(int(left), int(right)+1, 2):
+            time = src + max(0.,x-rect.left())*per_px
+            stop = min(src+span,time+2*per_px)
+            peak = 0.
+            for chunk in range(int(time//WAVE_CHUNK_MS),int(max(time,stop-.001)//WAVE_CHUNK_MS)+1):
+                values = data.get(chunk)
+                if values is None:
+                    continue
+                lo = max(0,int((time-chunk*WAVE_CHUNK_MS)//WAVE_BIN_MS))
+                hi = min(len(values),max(lo+1,int((stop-chunk*WAVE_CHUNK_MS)/WAVE_BIN_MS)+1))
+                if lo < hi:
+                    peak = max(peak,float(values[lo:hi].max()))
+            # Mild display gain keeps quieter speech legible; zero is silence.
+            size = max(.6,min(1.,peak*2.5)*(rect.height()/2-1))
+            p.drawLine(QPointF(x,center-size),QPointF(x,center+size))
 
-            diamond = QPolygonF([
-                QPointF(kx, ky - size),
-                QPointF(kx + size, ky),
-                QPointF(kx, ky + size),
-                QPointF(kx - size, ky)
-            ])
+    @staticmethod
+    def _audio_muted(clip, track):
+        return bool(track.get("muted") or clip.get("muted") or clip.get("audio_extracted"))
 
-            p.drawPolygon(diamond)
+    def draw_clip(self, p, visible_rect, clip, start, end, y, kind, rect_override=None, ghost=False):
+        rect = rect_override or QRectF(self.x(start),y+2,max(1,self.x(end)-self.x(start)),TRACK_HEIGHT-10)
+        visible = QRectF(visible_rect)
+        if not rect.intersects(visible):
+            return
+        selected = clip["id"] in self.selected_ids
+        color = QColor(TRACK_COLORS.get(kind,"#554626"))
+        track = self.track_at(y+1) or {}
+        muted = self._audio_muted(clip,track) if kind != "text" else False
+        p.save()
+        if not ghost and self.drag and self.drag[0] in ("move","layer_move") and self.drag_pos is not None and self.drag_origin is not None:
+            dragging_uid = (self.project["clips"][self.drag[1]]["id"]
+                            if self.drag[0]=="move" and 0<=self.drag[1]<len(self.project["clips"]) else self.drag[1])
+            if dragging_uid == clip["id"] and abs(self.drag_pos.x()-self.drag_origin.x())+abs(self.drag_pos.y()-self.drag_origin.y())>=4:
+                p.setOpacity(.45)
 
+        p.setBrush(color)
+        p.setPen(QPen(QColor("#F6E8AB") if ghost else QColor("#EBC451") if selected else color.lighter(145),2 if selected or ghost else 1))
+        p.drawRoundedRect(rect,4,4)
+        inner = rect.adjusted(1,1,-1,-1)
+        p.setClipRect(inner,Qt.ClipOperation.IntersectClip)
+        name = clip.get("name","Untitled")
+        if kind == "text":
+            name = "T  " + clip.get("text",name)
+        media = kind in ("video","overlay") and media_kind(clip) in ("video","image") and clip.get("path")
+        audio = kind=="audio"
+        if media or audio:
+            body = QRectF(inner.left(),inner.top()+TITLE_HEIGHT,inner.width(),max(1.,inner.height()-TITLE_HEIGHT-1))
+            if media:
+                self.draw_filmstrip(p,body,visible,clip,start,end,kind,ghost)
+            else:
+                self.draw_waveform(p,body,visible,clip,start,end,muted)
+            if muted and media:
+                # Muting affects sound, not the displayed video or pictures.
+                p.fillRect(body,QColor(0,0,0,38))
+            p.fillRect(QRectF(inner.left(),inner.top(),inner.width(),TITLE_HEIGHT),color.darker(115))
+            if muted and (audio or media_kind(clip)=="video"):
+                name = "Muted  ·  " + name
+            text_rect = QRectF(inner.left()+5,inner.top(),max(0.,inner.width()-10),TITLE_HEIGHT)
+        else:
+            text_rect = inner.adjusted(6,0,-6,-8)
+        p.setPen(QColor("#F2E7CA"))
+        text = p.fontMetrics().elidedText(name,Qt.TextElideMode.ElideRight,max(0,int(text_rect.width())))
+        p.drawText(text_rect,Qt.AlignVCenter|Qt.AlignLeft,text)
+
+        # Keep keyframe diamonds readable against the thumbnail/waveform.
+        if not ghost:
+            p.setPen(QPen(QColor("#171717"),1));p.setBrush(QColor("#EBC451"))
+            for local_time in keyframe_times(clip):
+                if not 0<=local_time<end-start:
+                    continue
+                kx,ky=self.x(start+local_time),rect.bottom()-6
+                p.drawPolygon(QPolygonF([QPointF(kx,ky-4),QPointF(kx+4,ky),QPointF(kx,ky+4),QPointF(kx-4,ky)]))
         p.restore()
+        if selected or ghost:
+            p.save()
+            p.setPen(QPen(QColor("#F7E8B2" if ghost else "#EBC451"),2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect,4,4)
+            if not ghost and rect.width()>=12:
+                grip = min(4.,rect.width()/4)
+                p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor("#EBC451"))
+                p.drawRoundedRect(QRectF(rect.left(),rect.top()+2,grip,rect.height()-4),2,2)
+                p.drawRoundedRect(QRectF(rect.right()-grip,rect.top()+2,grip,rect.height()-4),2,2)
+            p.restore()
 
     # ==========================
     # MOUSE SELECTION
@@ -490,6 +527,11 @@ class Canvas(QWidget):
         if event.button() != Qt.LeftButton:
             return
         x, y = event.position().x(), event.position().y()
+        if x < HEADER_WIDTH and y >= RULER_HEIGHT:
+            track = self.track_at(y)
+            if track and track.get("type") in ("video","audio","overlay"):
+                self.trackMuteRequested.emit(track["id"])
+            return
         if y < RULER_HEIGHT:
             self.marquee = None
             self.drag = ("seek",)
@@ -517,6 +559,8 @@ class Canvas(QWidget):
                     return
                 mode = self.drag_mode(x,a,b)
                 self.drag = (mode if isinstance(ident,int) else 'layer_'+mode, ident,x,x)
+                self.drag_origin = event.position()
+                self.drag_pos = event.position()
                 return
         self.select_ids(set())
         self.anchor = ""
@@ -561,11 +605,10 @@ class Canvas(QWidget):
 
             else:
 
-                self.drag = (
-                    *self.drag[:3],
-                    x
-                )
-
+                self.drag = (*self.drag[:3], x)
+                self.drag_pos = event.position()
+                if self.drag[0] in ("move","layer_move"):
+                    self.setCursor(Qt.ClosedHandCursor)
                 self.update()
 
             return
@@ -630,8 +673,12 @@ class Canvas(QWidget):
             self.update()
             return
         d = self.drag
-
+        if d and d[0] != "seek":
+            d = (*d[:3], event.position().x())
         self.drag = None
+        self.drag_pos = None
+        self.drag_origin = None
+        self.setCursor(Qt.ArrowCursor)
 
         self.update()
 
@@ -713,6 +760,60 @@ class Canvas(QWidget):
 # SCROLLABLE TIMELINE
 # ==========================
 
+class TrackHeader(QWidget):
+    """Pinned track controls; horizontal scroll never hides mute buttons."""
+    def __init__(self, timeline):
+        super().__init__(timeline.viewport())
+        self.timeline = timeline
+        self.buttons = {}
+        self.setAutoFillBackground(False)
+
+    def sync(self):
+        tracks = self.timeline.canvas.tracks()
+        ids = {t["id"] for t in tracks if t.get("type") in ("video","audio","overlay")}
+        for uid in list(self.buttons):
+            if uid not in ids:
+                self.buttons.pop(uid).deleteLater()
+        offset = self.timeline.verticalScrollBar().value()
+        for row,track in enumerate(tracks):
+            uid = track["id"]
+            if uid not in ids:
+                continue
+            if uid not in self.buttons:
+                b = QToolButton(self)
+                b.setCheckable(True)
+                b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                b.setIconSize(QSize(16,16))
+                b.setStyleSheet("QToolButton {background:#303030; border:1px solid #434343; border-radius:4px;} QToolButton:checked {background:#524628; border-color:#EBC451;} QToolButton:hover {border-color:#EBC451;}")
+                b.clicked.connect(lambda _checked=False, tid=uid:self.timeline.canvas.trackMuteRequested.emit(tid))
+                self.buttons[uid] = b
+            b = self.buttons[uid]
+            muted = bool(track.get("muted"))
+            b.setChecked(muted)
+            b.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted if muted else QStyle.StandardPixmap.SP_MediaVolume))
+            label = ("Unmute " if muted else "Mute ") + track.get("name","track") + " audio"
+            b.setToolTip(label)
+            b.setAccessibleName(label)
+            y = self.timeline.canvas.track_y(row)-offset
+            b.setGeometry(HEADER_WIDTH-30,y+16,24,24)
+            b.setVisible(y+TRACK_HEIGHT-6 > 0 and y < self.height())
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(event.rect(),QColor("#252525"))
+        offset = self.timeline.verticalScrollBar().value()
+        for row,track in enumerate(self.timeline.canvas.tracks()):
+            y = self.timeline.canvas.track_y(row)-offset
+            if y+TRACK_HEIGHT>=event.rect().top() and y<=event.rect().bottom():
+                self.timeline.canvas.draw_header(p,track,y)
+        p.setPen(QColor("#404040"));p.drawLine(HEADER_WIDTH-1,0,HEADER_WIDTH-1,self.height())
+
+    def mousePressEvent(self,event):
+        # Header labels deliberately never seek or change selected clips.
+        event.accept()
+
+
 class Timeline(QScrollArea):
 
     def __init__(self, project):
@@ -748,6 +849,11 @@ class Timeline(QScrollArea):
         )
 
         self.setWidget(self.canvas)
+        self.header = TrackHeader(self)
+        self.header.show()
+        self.horizontalScrollBar().valueChanged.connect(self._scrolled)
+        self.verticalScrollBar().valueChanged.connect(self._scrolled)
+        self.trackMuteRequested = self.canvas.trackMuteRequested
 
         self.seekRequested = self.canvas.seekRequested
 
@@ -801,6 +907,17 @@ class Timeline(QScrollArea):
         self.canvas.setMinimumWidth(0)
 
         self.canvas.resize(width, height)
+        self._sync_header()
+
+    def _sync_header(self):
+        if hasattr(self,"header"):
+            self.header.setGeometry(0,0,HEADER_WIDTH,self.viewport().height())
+            self.header.raise_()
+            self.header.sync()
+
+    def _scrolled(self, *_):
+        self.canvas.media_cache.discard_pending()
+        self._sync_header()
 
     def set_time(self, t):
 
@@ -814,6 +931,6 @@ class Timeline(QScrollArea):
 
     def set_zoom(self, value):
 
+        self.canvas.media_cache.discard_pending()
         self.canvas.pps = value
-
         self.refresh()

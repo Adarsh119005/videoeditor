@@ -94,30 +94,72 @@ class ColourProcessor:
                 + padded[1:-1, 2:]) * 0.125
 
     def big_blur(self, rgb, k=8):
-        h, w = rgb.shape[:2]
+        """Coarse local mean with smooth interpolation (no square blocks).
+
+        Clarity operates on broader detail than sharpen. Stronger clarity
+        exposes the old repeated-block boundaries, so interpolate the coarse
+        mean instead of magnifying each cell as a constant square.
+        """
+        h, w, channels = rgb.shape
         k = min(k, h, w)
-        h2, w2 = h // k * k, w // k * k
-        small = rgb[:h2, :w2].reshape(h2 // k, k, w2 // k, k, 3).mean(axis=(1,3))
+        if k <= 1:
+            return self.blur(self.blur(rgb))
+        pad_h, pad_w = (-h) % k, (-w) % k
+        padded = np.pad(rgb, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge") if pad_h or pad_w else rgb
+        ph, pw = padded.shape[:2]
+        small = padded.reshape(ph // k, k, pw // k, k, channels).mean(axis=(1, 3))
         small = self.blur(self.blur(small))
-        big = np.repeat(np.repeat(small, k, 0), k, 1)
-        return np.pad(big, ((0, h-h2), (0, w-w2), (0,0)), mode="edge")
+
+        def indices(length, count):
+            positions = np.clip((np.arange(length, dtype=np.float32) + .5) / k - .5,
+                                0., count - 1.)
+            left = positions.astype(np.intp)
+            return left, np.minimum(left + 1, count - 1), positions - left.astype(np.float32)
+
+        left, right, frac = indices(w, small.shape[1])
+        rows = np.take(small, left, axis=1)
+        other = np.take(small, right, axis=1)
+        other -= rows
+        other *= frac[None, :, None]
+        rows += other
+        top, bottom, frac = indices(h, small.shape[0])
+        big = np.take(rows, top, axis=0)
+        other = np.take(rows, bottom, axis=0)
+        other -= big
+        other *= frac[:, None, None]
+        big += other
+        return big
 
     def process(self, rgba, settings):
-        def g(key):
-            return max(-1., min(1., float(settings.get(key, 0))/100.))
+        # Independent stronger tuning. Stored slider values / keyframes
+        # remain unchanged; both preview and export use these same curves.
+        def g(key, lo=-100., hi=100.):
+            return max(lo, min(hi, float(settings.get(key, 0)))) / 100.
+
         temp, tint, exp, contrast = (g(k) for k in ("temperature", "tint", "exposure", "contrast"))
         highlights, brilliance, sat = (g(k) for k in ("highlights", "brilliance", "saturation"))
-        sharpen, clarity, fade = (g(k) for k in ("sharpen", "clarity", "fade"))
-        particles, vignette = g("particles"), g("vignette")
+        # The UI permits 150; previously 101..150 were all clipped to 100.
+        sharpen = g("sharpen", 0., 150.)
+        clarity = g("clarity", 0.)
+        fade = g("fade", 0.)
+        particles, vignette = g("particles", 0.), g("vignette")
+
+        # Make negative saturation responsive without overshooting into
+        # inverted colours. -100 still maps exactly to monochrome.
+        saturation_gain = (1. + sat) ** 2 if sat < 0 else 1. + 1.85 * sat
+        # Negative contrast should flatten progressively, not invert tones.
+        contrast_gain = 1. + 1.65 * contrast if contrast >= 0 else .06 + .94 * (1. + contrast) ** 1.45
+        fade_gain = 1. - fade * .55
+        fade_lift = fade * .30
 
         # Fuse channel offsets, exposure and contrast into a three-channel LUT.
         # This avoids repeated full-frame arithmetic for common adjustments.
         key = (temp, tint, exp, contrast)
         if self._lut_key != key:
             v = np.arange(256, dtype=np.float32)[:, None] / 255.
-            v = v + np.asarray([temp*.12+tint*.05, -tint*.10, -temp*.12+tint*.05], dtype=np.float32)
-            v *= 2. ** exp
-            v = (v - .5) * (1. + contrast * (1. if contrast > 0 else .8)) + .5
+            v = v + np.asarray([temp*.20+tint*.09, -tint*.18, -temp*.20+tint*.09], dtype=np.float32)
+            v *= 2. ** (exp * 1.65)
+            v = (v - .5) * contrast_gain + .5
             self._lut = np.clip(v, 0., 1.)
             self._lut_key = key
         if not any((highlights, brilliance, sat, sharpen, clarity, vignette, particles)):
@@ -125,7 +167,7 @@ class ColourProcessor:
             # float image, neighborhood blur, or temporary full-frame RGB.
             lut = self._lut
             if fade:
-                lut = lut * (1.-fade*.35) + fade*.20
+                lut = lut * fade_gain + fade_lift
             lut = np.rint(np.clip(lut, 0., 1.) * 255.).astype(np.uint8)
             for channel in range(3):
                 rgba[..., channel] = lut[rgba[..., channel], channel]
@@ -142,18 +184,18 @@ class ColourProcessor:
 
         if highlights:
             lum = self.luminance(rgb)
-            rgb += (lum * lum) * highlights * .25
+            rgb += (lum * lum) * highlights * .48
         if brilliance:
             lum = self.luminance(rgb)
-            rgb += (1.-lum)**2 * brilliance * .20
+            rgb += (1.-lum)**2 * brilliance * .36
         if sat:
             gray = self.luminance(rgb)
-            rgb *= 1.+sat
-            gray *= -sat
+            rgb *= saturation_gain
+            gray *= 1. - saturation_gain
             rgb += gray
         np.clip(rgb, 0., 1., out=rgb)
         if sharpen:
-            # Same cross-shaped unsharp filter as before, but calculate the
+            # Stronger cross-shaped unsharp filter; calculate the
             # high-frequency residual directly. No padded full-frame image.
             detail = rgb * 4.
             detail[1:] -= rgb[:-1]
@@ -165,24 +207,24 @@ class ColourProcessor:
             detail[-1] -= rgb[-1]
             detail[:, 0] -= rgb[:, 0]
             detail[:, -1] -= rgb[:, -1]
-            detail *= sharpen * 1.5 / 8.
+            detail *= sharpen * 2.75 / 8.
             rgb += detail
         if clarity:
-            rgb += (rgb - self.big_blur(rgb)) * clarity * .8
+            rgb += (rgb - self.big_blur(rgb)) * clarity * 1.45
         if fade:
-            rgb *= 1.-fade*.35
-            rgb += fade*.20
+            rgb *= fade_gain
+            rgb += fade_lift
         if vignette:
             h, w = rgb.shape[:2]
             if self.vignette is None or self.vignette.shape != (h,w,1):
                 x = np.linspace(-1., 1., w, dtype=np.float32)[None,:]
                 y = np.linspace(-1., 1., h, dtype=np.float32)[:,None]
-                self.vignette = np.clip((x*x+y*y-.15)/1.85, 0., 1.)[...,None]
-            rgb *= 1. - vignette*.65*self.vignette
+                self.vignette = np.clip((x*x+y*y-.10)/1.40, 0., 1.)[...,None]
+            rgb *= 1. - vignette*.88*self.vignette
         if particles:
             # Shared luminance grain keeps memory and CPU costs small.
             grain = self.rng.random(rgb.shape[:2]+(1,), dtype=np.float32)-.5
-            rgb += grain * abs(particles)*.16
+            rgb += grain * particles*.28
         np.clip(rgb, 0., 1., out=rgb)
         rgb *= 255.
         np.rint(rgb, out=rgb)

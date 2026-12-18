@@ -6,6 +6,7 @@ from fractions import Fraction
 from core.background import resolved_clip,resolved_overlay
 from core.editing import duration,main_duration,clip_duration,clip_speed
 from core.media import media_kind,IMAGE_EXT
+from core.tracks import main_clip_audio_muted
 
 IMAGES=IMAGE_EXT
 SIZES={'16:9':(1920,1080),'9:16':(1080,1920),'1:1':(1080,1080),'4:3':(1440,1080),'3:4':(1080,1440),'4:5':(1080,1350),'21:9':(2520,1080)}
@@ -149,15 +150,21 @@ class Graph:
         chain+=f',adelay={max(0,round(offset*1000))}:all=1'
         self.filters.append(chain+f'[{label}]');self.mix.append(f'[{label}]')
     def layered_audio(self,project):
-        muted_tracks={t.get('id') for t in project.get('tracks',[]) if t.get('muted')}
-        for kind,i in layers(project):
-            if i.get('track') in muted_tracks:continue
-            if kind=='audio':
-                if i.get('muted'):continue
-            elif kind=='overlay' and media_kind(i)=='video':
-                if i.get('muted',True):continue
-            else:continue
-            self.audio(i['path'],i.get('source_in',0)/1000,i['duration']/1000,i['start']/1000,i,required=kind=='audio',speed=clip_speed(i))
+        # Mute belongs to the actual track, even for older items missing a
+        # stored track ID. It does not remove video overlays from the picture.
+        for track in project.get('tracks',[]):
+            kind=track.get('type')
+            if track.get('muted') or (kind=='overlay' and track.get('hidden')):
+                continue
+            if kind not in ('audio','overlay'):
+                continue
+            for i in track.get('items',[]):
+                if kind=='audio':
+                    if i.get('muted'):continue
+                elif media_kind(i)=='video':
+                    if i.get('muted',True):continue
+                else:continue
+                self.audio(i['path'],i.get('source_in',0)/1000,i['duration']/1000,i['start']/1000,i,required=kind=='audio',speed=clip_speed(i))
     def finish_audio(self,require=False):
         if require and not self.mix:raise ValueError('There is no audible audio in this timeline.')
         self.filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={self.total}[silence]')
@@ -172,7 +179,7 @@ def build_audio_command(project,output,ffmpeg,ffprobe,options=None):
         length=clip_duration(c)/1000
         # Audio-only export ignores visual BG/cache/filter settings, and uses
         # the original selected audio stream, trim and timeline offset.
-        if media_kind(c)!='image' and not c.get('audio_extracted') and not c.get('muted'):
+        if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
             g.audio(c['path'],c['in']/1000,length,start,c,speed=clip_speed(c),source_length=(c['out']-c['in'])/1000)
         start+=length
     g.layered_audio(project);g.finish_audio(require=True)
@@ -199,7 +206,7 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
         v='v'
         for c in project.get('clips',[]):
             length=clip_duration(c)/1000
-            if media_kind(c)!='image' and not c.get('audio_extracted') and not c.get('muted'):
+            if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 g.audio(c['path'],c['in']/1000,length,start,c,speed=clip_speed(c),
                         source_length=(c['out']-c['in'])/1000)
             start+=length
@@ -220,7 +227,7 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
             # decoder tail rather than create black flashes at transitions.
             g.filters.append(f'[{idx}:{video["index"]}]{chain},{fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format=yuv420p[{label}]')
             vlabels.append(f'[{label}]')
-            if media_kind(c)!='image' and not c.get('audio_extracted') and not c.get('muted'):
+            if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 same=path==c['path'] and mi==c['in']
                 g.audio(c['path'],c['in']/1000,length,start,c,idx=idx if same else None,
                         speed=speed,source_length=(c['out']-c['in'])/1000)

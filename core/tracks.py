@@ -212,3 +212,13 @@ def active_items(project, time, kind=None):
                 result.append(item)
 
     return result
+
+
+def main_track_muted(project):
+    """Audio mute on the main video track; does not hide its picture."""
+    return any(t.get("type") == "video" and t.get("muted")
+               for t in project.get("tracks", []))
+
+
+def main_clip_audio_muted(project, clip):
+    return bool(main_track_muted(project) or clip.get("muted") or clip.get("audio_extracted"))

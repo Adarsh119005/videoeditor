@@ -3,24 +3,30 @@ from time import monotonic
 from PySide6.QtCore import QObject, QUrl, QSizeF, Qt
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
+from core.editing import clip_speed
 
 READY=(QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,QMediaPlayer.MediaStatus.BufferingMedia)
 PLAYING=QMediaPlayer.PlaybackState.PlayingState
 
 class OverlaySlot:
-    def __init__(self,owner,item,surface):
-        self.owner=owner;self.uid=item["id"];self.path=item["path"]
+    def __init__(self,owner,item,surface,media,t,running):
+        self.owner=owner;self.uid=item["id"];self.path=media.path;self.media_in=media.media_in;self.media_key=media.key;self.is_proxy=media.state=="proxy"
         self.scene=surface.scene_obj
         self.graphics=QGraphicsVideoItem()
         self.graphics.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
         self.scene.addItem(self.graphics)
         self.player=QMediaPlayer(owner)
         self.player.setVideoOutput(self.graphics) # no audio output; LayerAudio handles it separately
-        self.ready=False;self.target=0;self.running=False;self.serial=None
+        self.ready=False;self.target=max(0,int(self.media_in+(t-item["start"])*clip_speed(item)));self.running=running;self.serial=None
         self.geometry=None;self.next_sync=0.;self.drift=None
         self.player.mediaStatusChanged.connect(self.status)
-        self.player.errorOccurred.connect(lambda e,msg:owner.engine.error.emit("Overlay: "+msg))
+        self.player.errorOccurred.connect(self.error)
         self.player.setSource(QUrl.fromLocalFile(self.path))
+    def error(self,code,message):
+        if self.media_key and self.is_proxy:
+            self.owner.engine.proxies.reject(self.media_key)
+        else:
+            self.owner.engine.error.emit("Overlay: "+message)
     def status(self,status):
         if status not in READY or self.ready: return
         self.ready=True
@@ -44,7 +50,10 @@ class OverlaySlot:
             self.graphics.setOpacity(float(style.get("opacity",100))/100)
             self.graphics.setPos(float(style.get("x",0))*w/200,float(style.get("y",0))*h/200)
             self.graphics.setZValue(100+z)
-        target=max(0,int(item.get("source_in",0)+t-item["start"]))
+        speed=clip_speed(item)
+        if abs(self.player.playbackRate()-speed)>1e-6:
+            self.player.setPlaybackRate(speed)
+        target=max(0,int(self.media_in+(t-item["start"])*speed))
         new_seek=serial!=self.serial
         changed_run=running!=self.running
         old_target=self.target
@@ -70,16 +79,38 @@ class OverlaySlot:
 
 class VideoOverlays(QObject):
     def __init__(self,engine):
-        super().__init__(engine);self.engine=engine;self.slots={}
+        super().__init__(engine);self.engine=engine;self.slots={};self.choices={}
+    def _media(self,item):
+        e=self.engine
+        start=int(item.get("source_in",0))
+        end=start+max(1,round(item["duration"]*clip_speed(item)))
+        fingerprint=(item["path"],start,end,e.preview_quality,e.proxies.revision)
+        cached=self.choices.get(item["id"])
+        if cached and cached[0]==fingerprint:
+            return cached[1]
+        if (cached and cached[0][:-1]==fingerprint[:-1] and e.want_play
+                and cached[1].state=="preparing"):
+            # Keep the already-open overlay decoder through playback.
+            return cached[1]
+        media=e.proxies.resolve(item["path"],start,end,e.preview_quality,priority=False)
+        self.choices[item["id"]]=(fingerprint,media)
+        return media
+
     def update(self,surface,active,t,order):
         items={i["id"]:i for i in active if i.get("media_type")=="video"}
+        resolved={uid:self._media(item) for uid,item in items.items()}
         for uid in list(self.slots):
             slot=self.slots[uid]
-            if uid not in items or slot.path!=items[uid]["path"]:
+            media=resolved.get(uid)
+            if media is None or slot.path!=media.path or slot.media_in!=media.media_in:
                 self.slots.pop(uid).dispose()
+        for uid in list(self.choices):
+            if uid not in items:self.choices.pop(uid,None)
+        running=self.engine.clock_running()
         for uid,item in items.items():
-            if uid not in self.slots:self.slots[uid]=OverlaySlot(self,item,surface)
-            self.slots[uid].update(item,surface,t,self.engine.clock_running(),self.engine.audio_seek_serial,order.get(item.get("track"),0))
+            if uid not in self.slots:
+                self.slots[uid]=OverlaySlot(self,item,surface,resolved[uid],t,running)
+            self.slots[uid].update(item,surface,t,running,self.engine.audio_seek_serial,order.get(item.get("track"),0))
     def stop(self):
         for slot in self.slots.values():slot.dispose()
-        self.slots.clear()
+        self.slots.clear();self.choices.clear()

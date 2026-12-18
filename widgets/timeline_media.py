@@ -115,6 +115,8 @@ class TimelineMedia(QObject):
         self._thread = None
         self._closed = False
         self._cancel = Event()
+        self._suspended = False
+        self._job_cancel = None
 
     def _get(self, key):
         with self._cv:
@@ -122,7 +124,7 @@ class TimelineMedia(QObject):
             if key in cache:
                 cache.move_to_end(key)
                 return cache[key]
-            if self._closed or key == self._inflight or key in self._pending:
+            if self._closed or self._suspended or key == self._inflight or key in self._pending:
                 return None
             if len(self._pending) >= MAX_PENDING:
                 return None
@@ -152,22 +154,26 @@ class TimelineMedia(QObject):
     def _work(self):
         while True:
             with self._cv:
-                while not self._pending and not self._closed:
+                while (not self._pending or self._suspended) and not self._closed:
                     self._cv.wait()
                 if self._closed:
                     return
                 key, _ = self._pending.popitem(last=False)
                 self._inflight = key
+                cancel = self._job_cancel = Event()
             kind, path, a, b = key
             try:
-                result = decode_thumbnail(path, a, b, self._cancel) if kind == "thumb" else decode_peaks(path, a, b, self._cancel)
+                result = decode_thumbnail(path, a, b, cancel) if kind == "thumb" else decode_peaks(path, a, b, cancel)
             except Exception:
                 # Missing/damaged media should not stop other timeline jobs.
                 result = None
             with self._cv:
                 self._inflight = None
+                self._job_cancel = None
                 if self._closed:
                     return
+                if cancel.is_set():
+                    continue
                 cache = self._thumbs if kind == "thumb" else self._waves
                 cache[key] = result
                 limit = MAX_THUMBS if kind == "thumb" else MAX_WAVES
@@ -178,6 +184,19 @@ class TimelineMedia(QObject):
             except RuntimeError:
                 return
 
+    def set_suspended(self, suspended):
+        suspended=bool(suspended)
+        with self._cv:
+            if suspended==self._suspended:
+                return
+            self._suspended=suspended
+            if suspended:
+                self._pending.clear()
+                if self._job_cancel:self._job_cancel.set()
+            self._cv.notify_all()
+        if not suspended:
+            self.updated.emit()
+
     def discard_pending(self):
         with self._cv:
             self._pending.clear()
@@ -186,6 +205,7 @@ class TimelineMedia(QObject):
         with self._cv:
             self._closed = True
             self._cancel.set()
+            if self._job_cancel:self._job_cancel.set()
             self._pending.clear()
             self._thumbs.clear()
             self._waves.clear()

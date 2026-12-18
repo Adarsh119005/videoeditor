@@ -1,5 +1,5 @@
 from time import monotonic
-from PySide6.QtCore import QObject, Signal, QUrl, QTimer
+from PySide6.QtCore import QObject, Signal, QUrl, QTimer, Qt
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QWidget, QStackedLayout
@@ -14,12 +14,15 @@ from widgets.video_surface import VideoSurface
 from core.keyframes import evaluate_group
 from core.audio_tracks import set_track
 from core.tracks import main_clip_audio_muted
+from engine.proxy import ProxyManager, PreviewMedia, PROFILES, MAX_MERGE_MS
 
-# Clip khatam hone se itne ms pehle next clip standby player me preload hoga
-PRELOAD_MS = 1000
-
-# Manual seek par naya frame render hone ka chhota intezaar (ms)
-SWAP_DELAY_MS = 40
+# Open and seek the next *discontinuous* clip immediately. Native Qt may
+# report LoadedMedia before it delivers any image; preroll a muted frame
+# if the paused decoder hasn't produced one yet.
+PREROLL_MS = 100
+FRAME_WAIT_MS = 650
+FRAME_TOLERANCE_MS = 100
+PROXY_LOOKAHEAD = 5
 
 
 class Slot:
@@ -39,10 +42,24 @@ class Slot:
         self.path = None            # abhi kaunsi file loaded hai
         self.ready = False          # media loaded + position set
         self.pending = None         # load hone ke baad is position par jao
-        self.swap_on_ready = False  # ready hote hi active bana do
+        self.swap_on_ready = False
+        self.target = None
+        self.frame_ready = False
+        self.prepare_id = 0
+        self.priming = False
+        self.prepared_index = None
+        self.prepared_media = None
+        self.prepared_signature = None
+
+    def reset_target(self, target):
+        self.prepare_id += 1
+        self.target = target
+        self.frame_ready = False
+        self.priming = False
+        self.widget.invalidate_frames(expect_new=True)
 
     def load(self, path, target):
-        self.widget.invalidate_frames(expect_new=True)
+        self.reset_target(target)
         self.audio.setMuted(True)
         self.path = path
         self.ready = False
@@ -50,7 +67,9 @@ class Slot:
         self.player.setSource(QUrl.fromLocalFile(path))
 
     def clear(self):
-        self.widget.invalidate_frames(expect_new=True)
+        self.reset_target(None)
+        self.prepared_index = self.prepared_media = self.prepared_signature = None
+        self.widget.set_preroll(False)
         self.audio.setMuted(True)
         self.path = None
         self.ready = False
@@ -80,11 +99,19 @@ class Playback(QObject):
     error = Signal(str)
     playbackStateChanged = Signal(object)
     activeChanged = Signal()
+    previewChanged = Signal()
 
     def __init__(self, project, parent=None):
         super().__init__(parent)
 
         self.project = project
+        self.preview_quality = project.get("preview_quality", "Medium")
+        self.proxies = ProxyManager(self)
+        self.proxies.ready.connect(self._proxy_ready, Qt.ConnectionType.QueuedConnection)
+        self._clip_media = None
+        self._proxy_pending_switch = False
+        self._deferred_proxy = False
+        self._stopping = False
 
         # Do players: active (dikh raha) aur standby (next clip ready)
         self.a = Slot(self)
@@ -144,11 +171,117 @@ class Playback(QObject):
                 lambda st, s=slot: self.state_changed(s, st)
             )
             slot.widget.filterError.connect(self.error.emit)
+            slot.widget.video.videoSink().videoFrameChanged.connect(
+                lambda frame, s=slot: self._slot_frame(s,frame)
+            )
             slot.player.errorOccurred.connect(
                 lambda e, msg, s=slot: self.media_error(s,msg)
             )
 
     # ---------------- HELPERS ----------------
+
+    def _base_media(self, clip):
+        return _resolved_clip(clip, preview=self.preview_quality != "Full")
+
+    def _preview_media(self, index, priority=False, request=True):
+        clips = self.project["clips"]
+        path, media_in, media_out = self._base_media(clips[index])
+        original = PreviewMedia(path, media_in, media_out)
+        if self.preview_quality not in PROFILES or Path(path).suffix.lower() in IMAGE_EXT:
+            return original
+        # Adjacent, contiguous splits share a single proxy. This preserves
+        # the existing seamless same-file transition rather than decoding
+        # a new file at every cut. Noncontiguous trims are independent.
+        a,b = media_in,media_out
+        for n in range(index-1,-1,-1):
+            pp,aa,bb = self._base_media(clips[n])
+            if pp != path or bb != a:
+                break
+            a = aa
+            if b-a > MAX_MERGE_MS: break
+        if b-a <= MAX_MERGE_MS:
+            for n in range(index+1,len(clips)):
+                pp,aa,bb = self._base_media(clips[n])
+                if pp != path or aa != b:
+                    break
+                b = bb
+                if b-a > MAX_MERGE_MS: break
+        span = (a,b) if b-a <= MAX_MERGE_MS else (media_in,media_out)
+        return self.proxies.resolve(path, media_in, media_out, self.preview_quality,
+                                    span=span, priority=priority, request=request)
+
+    def set_preview_quality(self, quality):
+        if quality not in (*PROFILES, "Full"):
+            return
+        changed = quality != self.preview_quality
+        self.preview_quality = quality
+        for slot in (self.a,self.b):
+            slot.widget.set_preview_quality(quality)
+        if changed:
+            self.proxies.change_quality(quality)
+            if self.index is not None and not self.static_mode:
+                self.seek(self.t, self.want_play)
+        self.previewChanged.emit()
+
+    def _signature(self,index):
+        clip=self.project["clips"][index]
+        return (*self._base_media(clip), self.preview_quality,
+                clip.get("id"), clip_speed(clip), clip.get("audio_track",0))
+
+    def _prepared_for(self,slot,index):
+        return (slot.prepared_index==index and slot.prepared_media is not None
+                and slot.path==slot.prepared_media.path
+                and slot.prepared_signature==self._signature(index))
+
+    def _continuous_choice(self,old_index,old_media,index,chosen):
+        """Reuse just a genuinely contiguous source range, not any same file."""
+        if old_index is None or old_media is None or old_index+1!=index:
+            return None
+        a,b=self.project["clips"][old_index:index+1]
+        pa,_,ae=self._base_media(a)
+        pb,bs,be=self._base_media(b)
+        if (pa!=pb or ae!=bs or a.get("audio_track",0)!=b.get("audio_track",0)
+                or abs(clip_speed(a)-clip_speed(b))>1e-6):
+            return None
+        if old_media.path==chosen.path and old_media.media_out==chosen.media_in:
+            return chosen
+        # A freshly generated proxy must not interrupt an already-open,
+        # contiguous original stream during playback.
+        if old_media.path==pa and old_media.state!="proxy":
+            return PreviewMedia(pb,bs,be,
+                                "preparing" if chosen.state=="proxy" else chosen.state,
+                                chosen.key)
+        return None
+
+    def _proxy_ready(self, key):
+        if self._stopping:
+            return
+        chosen = self._clip_media
+        if chosen and chosen.key==key and self.index is not None and not self.static_mode:
+            new=self._preview_media(self.index,request=False)
+            if new.path!=chosen.path:
+                if self.want_play:
+                    # Keep the playing decoder and timestamp mapping fixed.
+                    self._deferred_proxy=True
+                elif self.waiting or self.switching:
+                    self._proxy_pending_switch=True
+                else:
+                    self.seek(self.t,False)
+                    return
+            elif new.state!=chosen.state:
+                self._clip_media=new
+        # Never discard a ready first frame at a cut just because the cache
+        # finished in the background. While paused we can safely upgrade it.
+        if not self.want_play and not self.waiting and not self.switching:
+            self.preload_next()
+        self.previewChanged.emit()
+
+    def _schedule_next_proxy(self,index):
+        # Several very short cuts may need separate cached files. Prepare
+        # them in timeline order with the existing single bounded worker.
+        count=2 if self.want_play else PROXY_LOOKAHEAD
+        for n in range(index+1,min(len(self.project["clips"]),index+1+count)):
+            self._preview_media(n)
 
     def update_animation(self):
         if self.static_mode and self.want_play:
@@ -176,6 +309,13 @@ class Playback(QObject):
             return
 
         clip = clips[self.index]
+
+        # positionChanged can arrive relatively infrequently on some Qt
+        # backends. Poll the actual media clock near the cut as well.
+        if self._clip_media and self.clock_running() and not self.advance_pending:
+            if self.active.player.position()>=self._clip_media.media_out:
+                self.queue_advance()
+                return
 
         if not any(frames for group in clip.get("keyframes", {}).values()
                    for frames in group.values()):
@@ -249,6 +389,7 @@ class Playback(QObject):
 
     def enter_static(self,path,end,clip=None):
         self.static_mode=True
+        self._clip_media=None
         self.static_t=self.t;self.static_end=end;self.static_anchor=monotonic()
         self.active.audio.setMuted(True);self.standby.audio.setMuted(True)
         self.active.clear();self.standby.clear()
@@ -259,6 +400,10 @@ class Playback(QObject):
             self.active.widget.apply_settings({}, {})
         self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState if self.want_play else QMediaPlayer.PlaybackState.PausedState)
         self.changed.emit(self.t)
+        self.previewChanged.emit()
+        if self.index is not None:
+            self._schedule_next_proxy(self.index)
+            self.preload_next()
 
     def clip_start(self, index):
         return sum(
@@ -267,53 +412,23 @@ class Playback(QObject):
         )
 
 
+    def _configure_slot(self,slot,index,local_time):
+        clip=self.project["clips"][index]
+        set_track(slot.player,clip.get("audio_track",0))
+        speed=clip_speed(clip)
+        if abs(slot.player.playbackRate()-speed)>1e-6:
+            slot.player.setPlaybackRate(speed)
+        slot.audio.setMuted(self.static_mode or slot is not self.active
+                           or main_clip_audio_muted(self.project,clip))
+        self.apply_audio_volume(clip,local_time,slot)
+        slot.widget.apply_settings(evaluate_group(clip,"video",local_time),
+                                   evaluate_group(clip,"adjustments",local_time))
+
     def apply_clip_settings(self):
-  
-      clips = self.project["clips"]
-  
-      if self.index is None:
-          return
-  
-      if not 0 <= self.index < len(clips):
-          return
-  
-      clip = clips[self.index]
-  
-      local_time = max(
-          0,
-          self.t - self.clip_start(self.index)
-      )
-  
-      video_settings = evaluate_group(
-          clip,
-          "video",
-          local_time
-      )
-  
-      adjustments = evaluate_group(
-          clip,
-          "adjustments",
-          local_time
-      )
-  
-      slot = (
-          self.standby
-          if self.waiting
-          else self.active
-      )
-  
-      set_track(slot.player, clip.get("audio_track", 0))
-      if abs(slot.player.playbackRate()-clip_speed(clip)) > 1e-6:
-          slot.player.setPlaybackRate(clip_speed(clip))
-      slot.audio.setMuted(
-          self.static_mode or slot is not self.active
-          or main_clip_audio_muted(self.project, clip)
-      )
-      self.apply_audio_volume(clip,local_time,slot)
-      slot.widget.apply_settings(
-          video_settings,
-          adjustments
-      )
+        if self.index is not None and 0<=self.index<len(self.project["clips"]):
+            self._configure_slot(self.standby if self.waiting else self.active,
+                                 self.index,max(0,self.t-self.clip_start(self.index)))
+
     def refresh_track_mute(self):
         """Update sound immediately without pausing, seeking or reloading video."""
         clips = self.project.get("clips", [])
@@ -335,23 +450,43 @@ class Playback(QObject):
         slot.audio.setVolume(min(1,self.audio.master*factor))
 
     def swap_slots(self):
-        old = self.active
-        self.active, self.standby = (
-            self.standby, self.active
-        )
-        # Stop the old audio before allowing the new active slot to play.
+        old=self.active
+        self.active,self.standby=self.standby,self.active
         old.audio.setMuted(True)
         old.player.pause()
         old.widget.set_preview_active(False)
+        self.active.priming=False
         self.apply_clip_settings()
         self.active.widget.set_preview_active(True)
-        self.stack.setCurrentWidget(
-            self.active.widget
-        )
-        self._preview_anchor = monotonic()
-        self.activeChanged.emit()
+        self.stack.setCurrentWidget(self.active.widget)
+        self._preview_anchor=monotonic()
+        # Resume the already-decoded player before emitting UI callbacks.
+        if self.want_play:
+            self.active.player.play()
+        else:
+            self.active.player.pause()
 
     def media_error(self,slot,message):
+        if self._stopping:
+            return
+        failed=slot.prepared_media
+        if slot is self.standby and not slot.swap_on_ready:
+            if failed and failed.state=="proxy":
+                self.proxies.reject(failed.key)
+            slot.clear()
+            self.preload_for=None
+            return
+        chosen=self._clip_media
+        if (not self._stopping and chosen and chosen.state=="proxy" and
+                slot.path==chosen.path and (slot is self.active or slot.swap_on_ready)):
+            self.proxies.reject(chosen.key)
+            playing=self.want_play
+            slot.ready=False;slot.pending=None;slot.path=None;slot.swap_on_ready=False
+            self.waiting=False
+            generation=self.generation
+            QTimer.singleShot(0,lambda:self.seek(self.t,playing)
+                              if not self._stopping and self.generation==generation else None)
+            return
         if slot is self.active or slot.swap_on_ready:
             self.waiting=False
             self.want_play=False
@@ -363,267 +498,288 @@ class Playback(QObject):
         slot.path=None
         slot.swap_on_ready=False
 
-    def finish_swap(self, slot, seek_id):
-        if seek_id != self.seek_id or slot is not self.standby or not slot.swap_on_ready:
+    def finish_swap(self,slot,seek_id,force=False):
+        if (self._stopping or seek_id!=self.seek_id or slot is not self.standby
+                or not slot.swap_on_ready or not slot.ready
+                or (not force and not slot.frame_ready)):
             return
-
-        slot.swap_on_ready = False
-        self.waiting = False
-
+        slot.swap_on_ready=False
+        self.waiting=False
+        old_switching=self.switching
+        self.switching=True
         self.swap_slots()
+        self.switching=old_switching
+        self.activeChanged.emit()
+        self.previewChanged.emit()
+        if self._proxy_pending_switch:
+            self._proxy_pending_switch=False
+            if self._clip_media:
+                key=self._clip_media.key
+                QTimer.singleShot(0,lambda k=key:self._proxy_ready(k))
+        self._queue_preload()
 
-        if self.want_play:
-            self.active.player.play()
+    def _queue_preload(self):
+        generation=self.generation
+        QTimer.singleShot(0,lambda:self.preload_next()
+                          if not self._stopping and generation==self.generation
+                          and not self.waiting and not self.switching else None)
+
+    def _slot_frame(self,slot,frame):
+        if (slot is not self.standby or not slot.ready or slot.pending is not None
+                or slot.frame_ready or slot.target is None or not frame.isValid()):
+            return
+        # Ignore a delayed frame belonging to the old seek where the decoder
+        # exposes frame timestamps. Some backends report -1 (unknown).
+        stamp=frame.startTime() if hasattr(frame,"startTime") else -1
+        if stamp>=0:
+            end=frame.endTime() if hasattr(frame,"endTime") else -1
+            if (stamp>1000*(slot.target+FRAME_TOLERANCE_MS)
+                    or max(stamp,end)<1000*(slot.target-FRAME_TOLERANCE_MS)):
+                return
+        elif abs(slot.player.position()-slot.target)>FRAME_TOLERANCE_MS:
+            return
+        slot.frame_ready=True
+        if slot.priming:
+            slot.priming=False
+            slot.player.pause()
+        if slot.swap_on_ready:
+            sid=self.seek_id
+            QTimer.singleShot(0,lambda:self.finish_swap(slot,sid))
+
+    def _prime_slot(self,slot,token):
+        if (self._stopping or slot is not self.standby or token!=slot.prepare_id
+                or not slot.ready or slot.frame_ready or slot.priming):
+            return
+        slot.audio.setMuted(True)
+        slot.priming=True
+        slot.player.play()
+
+    def _frame_timeout(self,slot,token,sid=None):
+        if self._stopping or slot is not self.standby or token!=slot.prepare_id:
+            return
+        if sid is not None and sid!=self.seek_id:
+            return
+        if slot.priming:
+            slot.priming=False
+            slot.player.pause()
+        if slot.swap_on_ready and slot.ready:
+            # Backend-specific fallback: some decoders won't deliver a
+            # paused frame. Never deadlock transport waiting for a signal.
+            self.finish_swap(slot,self.seek_id,force=True)
+
+    def _wait_for_frame(self,slot):
+        if slot.frame_ready:
+            sid=self.seek_id
+            QTimer.singleShot(0,lambda:self.finish_swap(slot,sid))
+        elif slot.ready:
+            token,sid=slot.prepare_id,self.seek_id
+            self._prime_slot(slot,token)
+            QTimer.singleShot(FRAME_WAIT_MS,lambda:self._frame_timeout(slot,token,sid))
+
+    def _prepare_position(self,slot,target):
+        # Pause before seeking so Qt can render a frame even though standby
+        # has never been played. No seek happens at a prepared cut.
+        slot.reset_target(target)
+        slot.audio.setMuted(True)
+        slot.player.pause()
+        if slot.player.position()!=target:
+            slot.player.setPosition(target)
+        # A new source at offset zero still needs an actual frame callback.
+        token=slot.prepare_id
+        QTimer.singleShot(PREROLL_MS,lambda:self._prime_slot(slot,token))
+        QTimer.singleShot(FRAME_WAIT_MS,lambda:self._frame_timeout(slot,token))
+        if slot.swap_on_ready and slot.frame_ready:
+            self._wait_for_frame(slot)
+
+    def _prepare_slot(self,slot,index,media,target):
+        clip=self.project["clips"][index]
+        slot.prepared_index=index
+        slot.prepared_media=media
+        slot.prepared_signature=self._signature(index)
+        if slot.widget.static_mode:
+            slot.widget.clear_static()
+        slot.widget.set_preroll(True)
+        # Store the target before setSource: LoadedMedia may be synchronous.
+        if slot.path==media.path and slot.ready:
+            offset=max(0,round((target-media.media_in)/clip_speed(clip)))
+            self._configure_slot(slot,index,offset)
+            if slot.frame_ready and slot.target==target and abs(slot.player.position()-target)<=FRAME_TOLERANCE_MS:
+                if slot.swap_on_ready:
+                    self._wait_for_frame(slot)
+            else:
+                self._prepare_position(slot,target)
+        elif slot.path==media.path and slot.pending is not None:
+            slot.pending=target
+            slot.target=target
         else:
-            self.active.player.pause()
+            slot.load(media.path,target)
 
     def stop(self):
+        self._stopping = True
         self.want_play = False
         self.animation_timer.stop()
+        self.proxies.close()
         for slot in (self.a, self.b):
+            slot.prepare_id+=1
             slot.player.stop()
+            slot.player.setSource(QUrl())
             slot.widget.shutdown()
 
     # ---------------- SEEK ----------------
 
-    def seek(self, t, play=None, continuous=False):
-
-        previous_index = self.index
+    def seek(self,t,play=None,continuous=False):
+        previous_index,previous_media=self.index,self._clip_media
+        self._proxy_pending_switch=False
+        self._deferred_proxy=False
         if not continuous:
-            self.audio_seek_serial += 1
-
-        self.generation += 1
-        self.seek_id += 1
-        self.advance_pending = False
-        self.waiting = False
-        self.preload_for = None
-
-        self.a.swap_on_ready = False
-        self.b.swap_on_ready = False
-
+            self.audio_seek_serial+=1
+            self.preload_for=None
+        self.generation+=1
+        self.seek_id+=1
+        self.advance_pending=False
+        self.waiting=False
+        self.a.swap_on_ready=self.b.swap_on_ready=False
         if play is not None:
-            self.want_play = play
-
-        total = duration(self.project)
-
-        self.t = max(0, min(int(t), total))
-        self._preview_anchor = monotonic()
-
-        # At the timeline end leave the last visible frame in place. For
-        # audio-only / overlay-only regions, use a monotonic transport clock.
-        if self.t >= total:
-            self.want_play=False;self.index=None
-            self.active.player.pause();self.standby.player.pause()
+            self.want_play=play
+        total=duration(self.project)
+        self.t=max(0,min(int(t),total))
+        self._preview_anchor=monotonic()
+        if self.t>=total:
+            self.want_play=False
+            self.index=None
+            self.active.player.pause()
+            self.standby.player.pause()
             if total==0 or self.t>main_duration(self.project):
                 self.enter_static(None,total)
             else:
                 self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PausedState)
                 self.changed.emit(self.t)
             return
-
         hit=locate(self.project,self.t)
         if not hit:
             self.index=None
             self.enter_static(None,total)
             return
-
         i,c,start=hit
-        path,media_in,media_out=resolved_clip(c)
+        chosen=self._preview_media(i,priority=True)
+        fresh=chosen
+        act,sb=self.active,self.standby
+        same_stream=self._continuous_choice(previous_index,previous_media,i,chosen) if continuous else None
+        if same_stream is not None:
+            chosen=same_stream
+        elif continuous and self._prepared_for(sb,i):
+            # Freeze path + source offset at preparation time. A new proxy
+            # completing at the boundary cannot invalidate this decoder.
+            chosen=sb.prepared_media
+        self._clip_media=chosen
+        self._deferred_proxy=(chosen.path!=fresh.path and fresh.state=="proxy")
+        path,media_in,media_out=chosen.path,chosen.media_in,chosen.media_out
         if Path(path).suffix.lower() in IMAGE_EXT:
             self.index=i
             self.enter_static(path,start+clip_duration(c),c)
             return
         if self.static_mode:
             self.static_mode=False
-            self.active.widget.clear_static()
-            self.standby.widget.clear_static()
+            if sb.widget.static_mode:
+                sb.widget.clear_static()
         target=int(media_in+round((self.t-start)*clip_speed(c)))
-
-        self.switching = True
-        self.index = i
-
-        act = self.active
-        sb = self.standby
-
-        if act.path == path:
-            act.player.setPlaybackRate(clip_speed(c))
-            # Same file (split clips) -> setSource nahi, flash nahi
-
-            act.audio.setMuted(
-                main_clip_audio_muted(self.project, c)
-            )
-            if act.pending is not None:
-                act.pending = target
-
-            else:
-                # A contiguous split is still the same source stream. Do not
-                # rewind an already-playing stream when positionChanged arrives
-                # late: that flushes the native audio buffer and repeats sound.
-                pos = act.player.position()
-                clips = self.project["clips"]
-                seamless = (
-                    continuous
-                    and previous_index is not None
-                    and previous_index + 1 == i
-                    and resolved_clip(clips[previous_index])[0] == path
-                    and resolved_clip(clips[previous_index])[2] == media_in
-                    and target <= pos < media_out
-                    and act.player.playbackState() ==
-                        QMediaPlayer.PlaybackState.PlayingState
-                )
-                if seamless:
-                    self.t = start + round((pos-media_in)/clip_speed(c))
-                elif pos != target:
-                    act.widget.invalidate_frames(expect_new=True)
-                    act.player.setPosition(target)
-
-                if self.want_play:
-                    if act.player.playbackState() != (
-                        QMediaPlayer.PlaybackState.PlayingState
-                    ):
-                        act.player.play()
-                else:
-                    act.player.pause()
-
-        elif continuous and sb.path == path and sb.ready:
-            # Playback ke dauran: preloaded standby -> turant swap
-
-            if abs(sb.player.position() - target) > 80:
-                sb.widget.invalidate_frames(expect_new=True)
-                sb.player.setPosition(target)
-
-            self.swap_slots()
-
+        self.switching=True
+        self.index=i
+        swapped=False
+        # A same-file jump over trimmed-out footage is a hard cut: use the
+        # independently pre-seeked standby decoder, not the playing decoder.
+        if act.path==path and (not continuous or same_stream is not None):
+            self._configure_slot(act,i,self.t-start)
+            pos=act.player.position()
+            seamless=(continuous and same_stream is not None and target<=pos<media_out
+                      and act.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState)
+            if seamless:
+                self.t=start+round((pos-media_in)/clip_speed(c))
+            elif pos!=target:
+                act.widget.invalidate_frames(expect_new=True)
+                act.player.setPosition(target)
             if self.want_play:
-                self.active.player.play()
+                if act.player.playbackState()!=QMediaPlayer.PlaybackState.PlayingState:
+                    act.player.play()
             else:
-                self.active.player.pause()
-
+                act.player.pause()
         else:
-            # Manual seek / preload nahi hua:
-            # naya clip standby me load karo, jab tak ready na ho
-            # purana frame screen par rahega (black nahi dikhega)
-
-            act.player.pause()
-
-            self.waiting = True
-            sb.swap_on_ready = True
-
-            if sb.path == path and sb.ready:
-                sb.pending = None
-                if sb.player.position() != target:
-                    sb.widget.invalidate_frames(expect_new=True)
-                    sb.player.setPosition(target)
-                sb.player.pause()
-
-                sid = self.seek_id
-                QTimer.singleShot(
-                    SWAP_DELAY_MS,
-                    lambda s=sb, n=sid: self.finish_swap(s, n)
-                )
-
-            elif sb.path == path:
-                # Abhi load ho raha hai
-                sb.pending = target
-
+            prepared=(self._prepared_for(sb,i) and sb.path==path
+                      and sb.target==target and sb.ready and sb.frame_ready
+                      and abs(sb.player.position()-target)<=FRAME_TOLERANCE_MS)
+            if prepared:
+                self.swap_slots()
+                swapped=True
             else:
-                sb.load(path, target)
-                sb.player.pause()
-
-        self.switching = False
-
+                act.player.pause()
+                self.waiting=True
+                sb.swap_on_ready=True
+                self._prepare_slot(sb,i,chosen,target)
+                if sb.ready:
+                    self._wait_for_frame(sb)
+        self.switching=False
+        if swapped:
+            self.activeChanged.emit()
         self.changed.emit(self.t)
         self.apply_clip_settings()
+        self._schedule_next_proxy(i)
+        self.previewChanged.emit()
+        if not self.waiting:
+            self.preload_next()
 
     # ---------------- PRELOAD ----------------
 
     def preload_next(self):
-
-        if self.index is None:
+        if self._stopping or self.waiting or self.switching or self.index is None:
             return
-
-        nxt = self.index + 1
-        clips = self.project["clips"]
-
-        if nxt >= len(clips) or self.preload_for == nxt:
+        clips=self.project["clips"]
+        if not 0<=self.index<len(clips):
             return
-
-        self.preload_for = nxt
-
-        c = clips[nxt]
-
-        # Same file ho to preload ki zaroorat nahi
-        path, target, _ = resolved_clip(c)
-        if path == self.active.path:
+        if (self.want_play and self.preload_for is not None
+                and self.index<self.preload_for<len(clips)
+                and self._prepared_for(self.standby,self.preload_for)):
             return
-
-        sb = self.standby
-        sb.audio.setMuted(True)
-
-        if sb.path == path and sb.ready:
-            sb.pending = None
-            if sb.player.position() != target:
-                sb.widget.invalidate_frames(expect_new=True)
-                sb.player.setPosition(target)
-            sb.player.pause()
-        else:
-            sb.load(path, target)
-            sb.player.pause()
+        prev_index=self.index
+        prev_media=self._clip_media
+        for nxt in range(self.index+1,len(clips)):
+            chosen=self._preview_media(nxt)
+            if Path(chosen.path).suffix.lower() in IMAGE_EXT:
+                # No decoder is needed for this still. Its next video will
+                # be warmed as soon as the still becomes active.
+                return
+            same=self._continuous_choice(prev_index,prev_media,nxt,chosen)
+            if same is not None:
+                prev_index,prev_media=nxt,same
+                continue
+            sb=self.standby
+            if self._prepared_for(sb,nxt):
+                if self.want_play or sb.prepared_media.path==chosen.path:
+                    self.preload_for=nxt
+                    return
+            self.preload_for=nxt
+            self._prepare_slot(sb,nxt,chosen,chosen.media_in)
+            return
 
     # ---------------- MEDIA STATUS ----------------
-
-    def status(self, slot, status):
-        if self.static_mode: return
-
-        if status in (
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia
-        ):
-
+    def status(self,slot,status):
+        if self._stopping:
+            return
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia,
+                      QMediaPlayer.MediaStatus.BufferedMedia):
             if slot.pending is None:
-                slot.ready = True
                 return
-
-            target = slot.pending
-            slot.pending = None
-            slot.ready = True
-            self.apply_clip_settings()
-
-            self.switching = True
-            if slot.player.position() != target:
-                slot.widget.invalidate_frames(expect_new=True)
-                slot.player.setPosition(target)
-
-            if slot.swap_on_ready:
-                slot.player.pause()
-
-                sid = self.seek_id
-                QTimer.singleShot(
-                    SWAP_DELAY_MS,
-                    lambda s=slot, n=sid: self.finish_swap(s, n)
-                )
-
-            elif slot is self.active:
-                if self.want_play:
-                    QTimer.singleShot(0, self.resume_playback)
-                else:
-                    slot.player.pause()
-
-            else:
-                # Standby: pause par rakho taaki pehla frame ready rahe
-                slot.player.pause()
-
-            self.switching = False
-
-        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
-
-            if (
-                slot is self.active
-                and self.want_play
-                and not self.switching
-                and not self.waiting
-                and slot.pending is None
-            ):
+            target=slot.pending
+            slot.pending=None
+            slot.ready=True
+            index=slot.prepared_index
+            if index is not None and 0<=index<len(self.project["clips"]):
+                media=slot.prepared_media
+                local=max(0,round((target-media.media_in)/clip_speed(self.project["clips"][index])))
+                self._configure_slot(slot,index,local)
+            self._prepare_position(slot,target)
+        elif status==QMediaPlayer.MediaStatus.EndOfMedia:
+            if (slot is self.active and self.want_play and not self.static_mode
+                    and not self.switching and not self.waiting and slot.pending is None):
                 self.queue_advance()
 
     def resume_playback(self):
@@ -676,6 +832,8 @@ class Playback(QObject):
             else:
                 self.want_play=False;self.t=end
                 self.active.player.pause()
+                self.standby.player.pause()
+                self.standby.priming=False
                 self.changed.emit(self.t)
             return
 
@@ -701,13 +859,14 @@ class Playback(QObject):
 
         c = self.project["clips"][self.index]
         start = self.clip_start(self.index)
-        _, media_in, media_out = resolved_clip(c)
+        # Frozen mapping of the media currently opened by the active slot.
+        # A worker may finish a proxy during playback; do not suddenly change
+        # source-relative timestamps until the controlled switch actually occurs.
+        if self._clip_media is None:
+            return
+        media_in, media_out = self._clip_media.media_in,self._clip_media.media_out
 
         if self.want_play:
-
-            # Clip khatam hone wala hai -> next preload karo
-            if pos >= media_out - PRELOAD_MS*clip_speed(c):
-                self.preload_next()
 
             if pos >= media_out:
                 self.queue_advance()
@@ -750,3 +909,9 @@ class Playback(QObject):
             self.changed.emit(self.t)
         self.active.player.pause()
         self.standby.player.pause()
+        self.standby.priming=False
+        if self._clip_media and self._clip_media.key:
+            self._proxy_ready(self._clip_media.key)
+        if self.index is not None:
+            self._schedule_next_proxy(self.index)
+            self.preload_next()

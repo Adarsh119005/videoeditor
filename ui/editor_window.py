@@ -21,6 +21,7 @@ from core.editing import duration,main_duration,locate,append_clip,split,clip_du
 from core.media import media_kind,normalize_media_tracks,add_audio,AUDIO_EXT,IMAGE_EXT,VIDEO_EXT
 from widgets.audio_inspector import AudioInspector
 from engine.playback import Playback
+from engine.proxy import PROFILE_LABEL
 from widgets.timeline import Timeline
 from widgets.inspector import Inspector
 from core.keyframes import (
@@ -191,6 +192,14 @@ class EditorWindow(QMainWindow):
         self.preview_container.set_ratio(
             self.project.get("aspect_ratio", "Original")
         )
+        self.preview_status=QLabel("Preview • original")
+        self.preview_status.setStyleSheet("color:#B5B5B5; font-size:11px;")
+        self.preview_status.setToolTip("Actual decoded frame resolution and recent frame delivery rate; not the export settings.")
+        pl.addWidget(self.preview_status)
+        self._next_preview_metrics=0.
+        self._last_preview_metrics=((0,0),0.,0.)
+        self.engine.previewChanged.connect(self.refresh_preview_status)
+        self.engine.proxies.workingChanged.connect(self.on_proxy_working, Qt.ConnectionType.QueuedConnection)
         controls=QHBoxLayout();pl.addLayout(controls)
         self.time=QLabel('00:00');controls.addWidget(self.time);controls.addStretch()
         self.play=self.icon_button('play','Play / Pause',self.engine.toggle);controls.addWidget(self.play);controls.addStretch()
@@ -208,7 +217,7 @@ class EditorWindow(QMainWindow):
         ])
 
         self.quality_combo.setFixedWidth(80)
-        self.quality_combo.setToolTip("Low: reduced detail for slower PCs. Medium: screen-resolution preview. High/Full: extra detail, higher CPU load. Export quality is unchanged.")
+        self.quality_combo.setToolTip("Low: up to 360p proxy. Medium: 540p. High: 720p. Full: original source. Proxies are prepared once per trimmed range; export always uses original media.")
 
         self.quality_combo.setCurrentText(
             self.project.get("preview_quality", "Medium")
@@ -430,6 +439,7 @@ class EditorWindow(QMainWindow):
         b=QPushButton();b.setObjectName('iconButton');b.setIcon(get_icon(name));b.setIconSize(QSize(18,18));b.setFixedSize(32,32);b.setToolTip(tooltip);b.clicked.connect(callback);return b
     def update_play_icon(self,state):
         self.play.setIcon(get_icon('pause' if state==QMediaPlayer.PlaybackState.PlayingState else 'play',ACCENT))
+        self.update_preview_load_state()
     def insertion_index(self,t):
         start=0
         for i,c in enumerate(self.project['clips']):
@@ -873,6 +883,11 @@ class EditorWindow(QMainWindow):
         self.layer_audio.sync()
 
     def preview_tick(self):
+        self.update_preview_load_state()
+        if monotonic() >= getattr(self,"_next_preview_metrics",0.):
+            self._last_preview_metrics=self.engine.active.widget.preview_metrics()
+            self._next_preview_metrics=monotonic()+1.
+            self.refresh_preview_status()
         surface = self.engine.active.widget
         t = self.engine.preview_time()
         sample = (self.engine.active is self.engine.a, t,
@@ -919,6 +934,44 @@ class EditorWindow(QMainWindow):
 
         self.saved.setText("Unsaved changes")
 
+    def update_preview_load_state(self):
+        if hasattr(self,"timeline"):
+            self.timeline.canvas.media_cache.set_suspended(
+                self.engine.want_play or self.engine.proxies.working())
+
+    def on_proxy_working(self, _working):
+        self.refresh_preview_status()
+
+    def refresh_preview_status(self):
+        if not hasattr(self,"preview_status"):
+            return
+        self.update_preview_load_state()
+        e=self.engine
+        chosen=e._clip_media
+        quality=e.preview_quality
+        size,decoded,shown=getattr(self,"_last_preview_metrics",((0,0),0.,0.))
+        if e.static_mode:
+            label="Still / audio preview"
+        elif chosen and chosen.state=="proxy":
+            label=f"{quality} proxy ({PROFILE_LABEL.get(quality,quality)})"
+        elif chosen and chosen.state=="preparing":
+            if e._deferred_proxy:
+                label=f"{quality} proxy ready • pause to switch"
+            else:
+                label=f"Preparing {quality} proxy • original for now"
+        elif chosen and chosen.state=="failed":
+            label=f"{quality} proxy unavailable • original"
+        else:
+            label=f"{quality} • original"
+        if e.waiting and e.want_play:
+            label+=" | Buffering clip"
+        if all(size) and not e.static_mode and not e.waiting:
+            label+=f" | {size[0]}×{size[1]}"
+        if e.clock_running() and not e.static_mode and all(size):
+            label+=f" | {shown:.0f} fps"
+            if decoded-shown>3:label+=f" (decode {decoded:.0f})"
+        if self.preview_status.text()!=label:self.preview_status.setText(label)
+
     def change_preview_quality(self, quality):
 
         self.project["preview_quality"] = quality
@@ -948,6 +1001,8 @@ class EditorWindow(QMainWindow):
 
             surface.viewport().update()
 
+        self.engine.set_preview_quality(quality)
+        self.refresh_preview_status()
         self.saved.setText("Unsaved changes")
 
     def toggle_fullscreen(self):

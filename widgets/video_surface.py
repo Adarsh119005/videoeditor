@@ -75,6 +75,7 @@ class VideoSurface(QGraphicsView):
         self.adjustments = {}
         self.quality = "Medium"
         self.preview_active = True
+        self.preroll_active = False
         self.generation = 0
         self._filter_enabled = False
         self._reported_error = False
@@ -82,6 +83,10 @@ class VideoSurface(QGraphicsView):
         self._last_map = 0.
         self._waiting_for_frame = False
         self._last_preview_request = None
+        self._frame_size = (0,0)
+        self._metric_frames = 0
+        self._metric_rendered = 0
+        self._metric_time = monotonic()
         self.worker = PreviewFilter(self)
         self.worker.available.connect(self._filter_result, Qt.ConnectionType.QueuedConnection)
         self.video.videoSink().videoFrameChanged.connect(self._new_frame)
@@ -167,6 +172,10 @@ class VideoSurface(QGraphicsView):
             if not enabled:
                 self._show_native()
         if enabled:
+            if self.preroll_active:
+                # An edit may change the next clip's settings while its
+                # decoder is parked. Discard old standby filter results.
+                self.invalidate_frames(self._waiting_for_frame)
             self._submit_current()
 
     def _show_native(self):
@@ -177,6 +186,8 @@ class VideoSurface(QGraphicsView):
     def invalidate_frames(self, expect_new=False):
         """Discard results from old source/seeks, not from animated sliders."""
         self.generation += 1
+        if expect_new:
+            self._frame_size=(0,0)
         self._last_preview_request = None
         self._waiting_for_frame = expect_new
         self.worker.discard_pending()
@@ -184,15 +195,25 @@ class VideoSurface(QGraphicsView):
         if expect_new:
             self._show_native()
 
+    def set_preroll(self, enabled):
+        # Process only the first prepared frame while this view is hidden.
+        # Unlike normal playback this never enables standby repainting.
+        self.preroll_active=bool(enabled) and not self.preview_active
+
     def set_preview_active(self, active):
         if active == self.preview_active:
             return
+        keep_preroll=active and self.preroll_active and not self._waiting_for_frame
         self.preview_active = active
-        self.invalidate_frames(self._waiting_for_frame)
-        # Standby still decodes its preloaded frame; do not filter or repaint it.
+        self.preroll_active = False
+        self._metric_frames=self._metric_rendered=0
+        self._metric_time=monotonic()
+        if not keep_preroll:
+            self.invalidate_frames(self._waiting_for_frame)
         self.setUpdatesEnabled(active)
         if active:
-            self._submit_current()
+            if not keep_preroll:
+                self._submit_current()
             self.viewport().update()
 
     def set_preview_quality(self, quality):
@@ -206,11 +227,22 @@ class VideoSurface(QGraphicsView):
         if self.static_mode or not frame.isValid():
             return
         self._waiting_for_frame = False
-        if self.preview_active and self._filter_enabled:
+        if self.preroll_active and self._filter_enabled:
             self._enqueue(frame)
+        if self.preview_active:
+            self._metric_frames += 1
+            if hasattr(frame,"size"):
+                size=frame.size()
+                self._frame_size=(size.width(),size.height())
+            elif hasattr(frame,"image"):
+                self._frame_size=(frame.image.width(),frame.image.height())
+            if self._filter_enabled:
+                self._enqueue(frame)
+            else:
+                self._metric_rendered += 1
 
     def _submit_current(self):
-        if self.static_mode or self._waiting_for_frame or not self.preview_active or not self._filter_enabled:
+        if self.static_mode or self._waiting_for_frame or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
             return
         frame = self.video.videoSink().videoFrame()
         if frame.isValid():
@@ -247,14 +279,16 @@ class VideoSurface(QGraphicsView):
             self._filtered_ready(generation, image)
 
     def _filtered_ready(self, generation, image):
-        if self.static_mode or generation != self.generation or not self.preview_active or not self._filter_enabled:
+        if self.static_mode or generation != self.generation or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
             return
+        if self.preview_active:
+            self._metric_rendered += 1
         self.filtered.set_image(image)
         self.video.hide()
         self.filtered.show()
 
     def _filter_failed(self, generation, error):
-        if generation != self.generation or not self.preview_active:
+        if generation != self.generation or not (self.preview_active or self.preroll_active):
             return
         if error.startswith("Frame read: ") and not self._map_on_gui:
             self._map_on_gui = True
@@ -262,11 +296,28 @@ class VideoSurface(QGraphicsView):
             self._submit_current()
             return
         self._show_native()
-        if not self._reported_error:
+        if self.preview_active and not self._reported_error:
             self._reported_error = True
             self.filterError.emit("Preview filter unavailable for this frame: " + error)
 
+    def preview_metrics(self):
+        now=monotonic()
+        span=max(.001,now-self._metric_time)
+        incoming=self._metric_frames/span
+        rendered=self._metric_rendered/span
+        self._metric_frames=self._metric_rendered=0
+        self._metric_time=now
+        # A standby slot may already have a decoded frame before the swap.
+        # Reading its size requires no frame-to-image pixel copy.
+        if not all(self._frame_size) and not self.static_mode:
+            frame=self.video.videoSink().videoFrame()
+            if frame.isValid() and hasattr(frame,"size"):
+                size=frame.size()
+                self._frame_size=(size.width(),size.height())
+        return self._frame_size,incoming,rendered
+
     def shutdown(self):
         self.preview_active = False
+        self.preroll_active = False
         self.invalidate_frames()
         self.worker.close()

@@ -8,6 +8,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import struct
 import uuid
 
 from PySide6.QtCore import QObject, Signal
@@ -125,6 +126,44 @@ def generate_proxy(job, output, cancel):
         return False, str(e)
 
 
+def proxy_file_complete(path):
+    """Cheap structural validation of our non-fragmented MP4 cache files.
+
+    Reads box headers only, not the video payload. FFmpeg's finalized
+    faststart files have ftyp, moov and a sized mdat within EOF. A truncated
+    file or interrupted encode is never treated as a finished proxy.
+    Decoder errors inside an otherwise valid payload are handled separately.
+    """
+    try:
+        with Path(path).open("rb") as f:
+            total = os.fstat(f.fileno()).st_size
+            pos = 0
+            seen = set()
+            for _ in range(4096):
+                if pos == total:
+                    return {b"ftyp", b"moov", b"mdat"} <= seen
+                if pos + 8 > total:
+                    return False
+                f.seek(pos)
+                size, kind = struct.unpack(">I4s", f.read(8))
+                header = 8
+                if size == 1:
+                    if pos + 16 > total:
+                        return False
+                    size = struct.unpack(">Q", f.read(8))[0]
+                    header = 16
+                # The generated MP4 is finalized with explicit box sizes.
+                if size < header or pos + size > total:
+                    return False
+                if kind in (b"ftyp", b"moov", b"mdat") and size == header:
+                    return False
+                seen.add(kind)
+                pos += size
+            return False
+    except (OSError, struct.error, ValueError):
+        return False
+
+
 class ProxyManager(QObject):
     """One asynchronous, bounded queue; file publication is atomic."""
     ready = Signal(str)  # key (also on failure)
@@ -141,6 +180,7 @@ class ProxyManager(QObject):
         self._thread = None
         self._closed = False
         self._failed = set()
+        self._validated = OrderedDict()
         self.revision = 0
         # Only prune at window startup, never delete media while it is playing.
         self._prune()
@@ -167,6 +207,33 @@ class ProxyManager(QObject):
         with self._cv:
             return self._current is not None or bool(self._queue)
 
+    def _usable(self, dest):
+        # Check a persistent reject marker before trusting even a previously
+        # validated file. A Windows player may still hold the MP4 open.
+        if dest.with_suffix(".invalid").exists():
+            return False
+        try:
+            st=dest.stat()
+            stamp=(st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        except OSError:
+            return False
+        key=str(dest)
+        with self._cv:
+            cached=self._validated.get(key)
+            if cached is not None and cached[0]==stamp:
+                self._validated.move_to_end(key)
+                return cached[1]
+        ok=proxy_file_complete(dest)
+        with self._cv:
+            self._validated[key]=(stamp,ok)
+            while len(self._validated)>512:
+                self._validated.popitem(last=False)
+        return ok
+
+    def is_rejected(self, key):
+        with self._cv:
+            return key in self._failed
+
     def resolve(self, path, media_in, media_out, quality, span=None, priority=False, request=True):
         original = PreviewMedia(str(path), int(media_in), int(media_out))
         if quality not in PROFILES:
@@ -179,7 +246,7 @@ class ProxyManager(QObject):
             if job.key in self._failed:
                 return PreviewMedia(str(path),int(media_in),int(media_out),"failed",job.key)
         dest = self.directory / (job.key + ".mp4")
-        if dest.is_file():
+        if self._usable(dest):
             return PreviewMedia(str(dest), int(media_in)-job.start,
                                 int(media_out)-job.start, "proxy", job.key)
         if request:
@@ -230,7 +297,7 @@ class ProxyManager(QObject):
             except RuntimeError: return
             final = self.directory / (job.key+".mp4")
             partial = self.directory / (job.key+".tmp."+uuid.uuid4().hex+".mp4")
-            ok = final.is_file()
+            ok = self._usable(final)
             if not ok:
                 # Don't exhaust the user's disk space for a preview.
                 try:
@@ -240,8 +307,18 @@ class ProxyManager(QObject):
                 if free >= 256 * 1024 * 1024:
                     ok, _ = generate_proxy(job, partial, cancel)
                 if ok and not cancel.is_set():
-                    try: os.replace(partial, final)
-                    except OSError: ok = final.is_file()
+                    ok = proxy_file_complete(partial)
+                    if ok:
+                        try:
+                            os.replace(partial, final)
+                            final.with_suffix(".invalid").unlink(missing_ok=True)
+                            with self._cv:
+                                self._validated.pop(str(final), None)
+                            ok = self._usable(final)
+                        except OSError:
+                            # If the old file is still locked by the decoder,
+                            # keep using the original, never the broken cache.
+                            ok = self._usable(final)
             try: partial.unlink(missing_ok=True)
             except OSError: pass
             with self._cv:
@@ -260,9 +337,20 @@ class ProxyManager(QObject):
                 return
 
     def reject(self, key):
+        # Don't retry a decoder failure endlessly this session. Keep using
+        # original media. Mark the generated cache for one fresh rebuild
+        # next session; do not unlink a file while Qt may hold it open.
         with self._cv:
+            if key in self._failed:
+                return
             self._failed.add(key)
+            self._queue.pop(key, None)
             self.revision += 1
+        if len(key)==32 and all(c in "0123456789abcdef" for c in key):
+            try:
+                (self.directory / (key+".invalid")).touch()
+            except OSError:
+                pass
 
     def close(self):
         with self._cv:

@@ -15,6 +15,7 @@ from core.keyframes import evaluate_group
 from core.audio_tracks import set_track
 from core.tracks import main_clip_audio_muted
 from engine.proxy import ProxyManager, PreviewMedia, PROFILES, MAX_MERGE_MS
+from engine.audio_device import AudioDeviceRouter
 
 # Open and seek the next *discontinuous* clip immediately. Native Qt may
 # report LoadedMedia before it delivers any image; preroll a muted frame
@@ -38,6 +39,7 @@ class Slot:
         self.audio.setVolume(0.7)
         # Only the active player may emit sound.
         self.audio.setMuted(True)
+        parent.audio_router.register(self.audio)
 
         self.path = None            # abhi kaunsi file loaded hai
         self.ready = False          # media loaded + position set
@@ -113,6 +115,8 @@ class Playback(QObject):
         self._deferred_proxy = False
         self._stopping = False
 
+        self.audio_router = AudioDeviceRouter(self)
+
         # Do players: active (dikh raha) aur standby (next clip ready)
         self.a = Slot(self)
         self.b = Slot(self)
@@ -136,6 +140,7 @@ class Playback(QObject):
         self.t = 0
         self._preview_anchor = monotonic()
         self.index = None
+        self._clip_binding = None
         self.want_play = False
         self.static_mode=False
         self.static_t=0
@@ -228,14 +233,44 @@ class Playback(QObject):
         return (*self._base_media(clip), self.preview_quality,
                 clip.get("id"), clip_speed(clip), clip.get("audio_track",0))
 
+    def _valid_index(self, index):
+        return index is not None and 0 <= index < len(self.project.get("clips", []))
+
+    def _bound_clip_valid(self):
+        # Index alone is insufficient: deleting/reordering an earlier clip
+        # can leave a different clip at the same numeric index.
+        return self._valid_index(self.index) and self._clip_binding == self._signature(self.index)
+
+    def invalidate_timeline(self):
+        """Detach old transport state before inspecting a structurally edited timeline."""
+        self.generation += 1
+        self.seek_id += 1
+        self.index = None
+        self._clip_binding = None
+        self._clip_media = None
+        self._proxy_pending_switch = self._deferred_proxy = False
+        self.preload_for = None
+        self.advance_pending = self.waiting = self.switching = False
+        # Keep a fully loaded decoder reusable, but cancel an unfinished
+        # load and invalidate all pending swap/preroll callbacks.
+        for slot in (self.a, self.b):
+            slot.swap_on_ready = False
+            slot.prepare_id += 1
+            slot.priming = False
+            slot.prepared_index = slot.prepared_media = slot.prepared_signature = None
+            if slot.pending is not None:
+                slot.clear()
+        self.pause(refresh_proxy=False)
+
     def _prepared_for(self,slot,index):
-        return (slot.prepared_index==index and slot.prepared_media is not None
+        return (self._valid_index(index) and slot.prepared_index==index and slot.prepared_media is not None
                 and slot.path==slot.prepared_media.path
-                and slot.prepared_signature==self._signature(index))
+                and slot.prepared_signature==self._signature(index)
+                and not (slot.prepared_media.state=="proxy" and self.proxies.is_rejected(slot.prepared_media.key)))
 
     def _continuous_choice(self,old_index,old_media,index,chosen):
         """Reuse just a genuinely contiguous source range, not any same file."""
-        if old_index is None or old_media is None or old_index+1!=index:
+        if not self._valid_index(old_index) or not self._valid_index(index) or old_media is None or old_index+1!=index:
             return None
         a,b=self.project["clips"][old_index:index+1]
         pa,_,ae=self._base_media(a)
@@ -255,6 +290,9 @@ class Playback(QObject):
 
     def _proxy_ready(self, key):
         if self._stopping:
+            return
+        if self.index is not None and not self._bound_clip_valid():
+            self.invalidate_timeline()
             return
         chosen = self._clip_media
         if chosen and chosen.key==key and self.index is not None and not self.static_mode:
@@ -279,6 +317,8 @@ class Playback(QObject):
     def _schedule_next_proxy(self,index):
         # Several very short cuts may need separate cached files. Prepare
         # them in timeline order with the existing single bounded worker.
+        if not self._valid_index(index):
+            return
         count=2 if self.want_play else PROXY_LOOKAHEAD
         for n in range(index+1,min(len(self.project["clips"]),index+1+count)):
             self._preview_media(n)
@@ -477,7 +517,7 @@ class Playback(QObject):
             self.preload_for=None
             return
         chosen=self._clip_media
-        if (not self._stopping and chosen and chosen.state=="proxy" and
+        if (self._bound_clip_valid() and chosen and chosen.state=="proxy" and
                 slot.path==chosen.path and (slot is self.active or slot.swap_on_ready)):
             self.proxies.reject(chosen.key)
             playing=self.want_play
@@ -502,6 +542,9 @@ class Playback(QObject):
         if (self._stopping or seek_id!=self.seek_id or slot is not self.standby
                 or not slot.swap_on_ready or not slot.ready
                 or (not force and not slot.frame_ready)):
+            return
+        if not self._bound_clip_valid() or not self._prepared_for(slot,self.index):
+            self.invalidate_timeline()
             return
         slot.swap_on_ready=False
         self.waiting=False
@@ -618,6 +661,7 @@ class Playback(QObject):
         self._stopping = True
         self.want_play = False
         self.animation_timer.stop()
+        self.audio_router.close()
         self.proxies.close()
         for slot in (self.a, self.b):
             slot.prepare_id+=1
@@ -628,7 +672,7 @@ class Playback(QObject):
     # ---------------- SEEK ----------------
 
     def seek(self,t,play=None,continuous=False):
-        previous_index,previous_media=self.index,self._clip_media
+        previous_index,previous_media=(self.index,self._clip_media) if continuous and self._bound_clip_valid() else (None,None)
         self._proxy_pending_switch=False
         self._deferred_proxy=False
         if not continuous:
@@ -647,6 +691,8 @@ class Playback(QObject):
         if self.t>=total:
             self.want_play=False
             self.index=None
+            self._clip_binding=None
+            self._clip_media=None
             self.active.player.pause()
             self.standby.player.pause()
             if total==0 or self.t>main_duration(self.project):
@@ -658,9 +704,11 @@ class Playback(QObject):
         hit=locate(self.project,self.t)
         if not hit:
             self.index=None
+            self._clip_binding=None
             self.enter_static(None,total)
             return
         i,c,start=hit
+        self._clip_binding=self._signature(i)
         chosen=self._preview_media(i,priority=True)
         fresh=chosen
         act,sb=self.active,self.standby
@@ -733,7 +781,7 @@ class Playback(QObject):
         if self._stopping or self.waiting or self.switching or self.index is None:
             return
         clips=self.project["clips"]
-        if not 0<=self.index<len(clips):
+        if not self._bound_clip_valid():
             return
         if (self.want_play and self.preload_for is not None
                 and self.index<self.preload_for<len(clips)
@@ -772,7 +820,12 @@ class Playback(QObject):
             slot.pending=None
             slot.ready=True
             index=slot.prepared_index
-            if index is not None and 0<=index<len(self.project["clips"]):
+            if not self._prepared_for(slot,index):
+                if slot.swap_on_ready:
+                    self.invalidate_timeline()
+                slot.clear()
+                return
+            if self._valid_index(index):
                 media=slot.prepared_media
                 local=max(0,round((target-media.media_in)/clip_speed(self.project["clips"][index])))
                 self._configure_slot(slot,index,local)
@@ -818,7 +871,7 @@ class Playback(QObject):
 
         self.advance_pending = False
 
-        if self.index is None or not self.want_play:
+        if not self.want_play or not self._bound_clip_valid():
             return
 
         clips = self.project["clips"]
@@ -852,8 +905,7 @@ class Playback(QObject):
             or self.waiting
             or self.advance_pending
             or slot.pending is not None
-            or self.index is None
-            or self.index >= len(self.project["clips"])
+            or not self._valid_index(self.index)
         ):
             return
 
@@ -898,7 +950,13 @@ class Playback(QObject):
                 True
             )
 
-    def pause(self):
+    def pause(self, refresh_proxy=True):
+        # A bulk edit used to mutate project["clips"] before pause() called
+        # _proxy_ready with the deleted index. Guard even callers that do not
+        # explicitly invalidate the timeline.
+        if self.index is not None and not self._bound_clip_valid():
+            self.invalidate_timeline()
+            return
 
         self.generation += 1
         self.advance_pending = False
@@ -910,6 +968,8 @@ class Playback(QObject):
         self.active.player.pause()
         self.standby.player.pause()
         self.standby.priming=False
+        if not refresh_proxy:
+            return
         if self._clip_media and self._clip_media.key:
             self._proxy_ready(self._clip_media.key)
         if self.index is not None:

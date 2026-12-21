@@ -1,5 +1,5 @@
 """Cancellable separate process exporting video and/or an independent audio mix."""
-import json,math,os,signal,subprocess,sys
+import json,math,os,signal,subprocess,sys,tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from engine.export_video import (build_command,build_audio_command,duration_ms,layers,
@@ -27,16 +27,20 @@ def cancel(*_):
     raise SystemExit(130)
 
 def read_exact(stream,size):
-    buf=bytearray()
-    while len(buf)<size:
-        chunk=stream.read(size-len(buf))
+    # Buffered pipe reads normally return the entire requested frame. Avoid
+    # two extra 8 MB allocations/copies for every 1080p RGBA frame.
+    data=stream.read(size)
+    if len(data)==size or not data:return data
+    parts=[data];remaining=size-len(data)
+    while remaining:
+        chunk=stream.read(remaining)
         if not chunk:break
-        buf.extend(chunk)
-    return bytes(buf)
+        parts.append(chunk);remaining-=len(chunk)
+    return b"".join(parts)
 
 class FrameReader:
     """One streaming decoder per active clip; no full video frame cache."""
-    def __init__(self,job,item,t,fps,canvas,main=False):
+    def __init__(self,job,item,t,fps,canvas,main=False,acceleration=None):
         from fractions import Fraction
         speed=clip_speed(item)
         if main:
@@ -64,26 +68,66 @@ class FrameReader:
         if rotation%180:w,h=h,w
         factor=min(1,canvas[0]/w,canvas[1]/h)
         self.w,self.h=max(2,round(w*factor/2)*2),max(2,round(h*factor/2)*2)
+        pix_fmt=str(v.get("pix_fmt",""))
+        self.opaque=bool(pix_fmt) and not any(x in pix_fmt for x in ("rgba","bgra","argb","abgr","yuva","gbrap","pal","ya8","ya16","ayuv"))
         # Do not discard alpha from transparent overlay video via interpolation.
         optical=job.get('optical') if main else False
         chain=video_chain(v,self.w,self.h,fps,speed,optical,length,False)
         scaler='lanczos' if job.get('options',{}).get('hq_scale') else 'bicubic'
-        chain+=f',scale={self.w}:{self.h}:flags={scaler},setsar=1,tpad=stop_mode=clone:stop_duration=0.2'
-        cmd=[job['ffmpeg'],'-hide_banner','-loglevel','error','-nostdin','-threads','2','-filter_threads','2',
-             '-ss',str(start),'-t',str(length),'-i',path,'-map',f'0:{v["index"]}','-an','-vf',chain,
-             '-t',str(remaining+.1),'-threads','1','-pix_fmt','rgba','-f','rawvideo','pipe:1']
-        self.proc=spawn(cmd,stdout=subprocess.PIPE)
-        self.last=None;self.done=False
+        scale=f'scale={self.w}:{self.h}:flags={scaler},setsar=1'
+        # Without motion interpolation, do deterministic native scaling and
+        # grading before CFR sampling. A 24 fps source exported at 60 fps
+        # should not grade the same source image two or three times.
+        if not optical and chain.endswith(f",fps={fps}"):
+            base=chain.rsplit(",",1)[0]+","+scale
+            suffix=f",fps={fps}"
+        else:
+            base=chain+","+scale
+            suffix=""
+        tail=suffix+",tpad=stop_mode=clone:stop_duration=0.2"
+        native=acceleration.filter_for(item) if main and acceleration and self.opaque else None
+        # A native grade runs in this sequential decoder (not a giant graph
+        # opening every source video simultaneously on a low-memory laptop).
+        self.native_applied=bool(native)
+        self.cwd=str(acceleration.directory) if native else None
+        self.cmd0=[job['ffmpeg'],'-hide_banner','-loglevel','error','-nostdin','-threads','2','-filter_threads','2',
+             '-ss',str(start),'-t',str(length),'-i',str(Path(path).resolve()),'-map',f'0:{v["index"]}','-an']
+        self.cmd1=['-t',str(remaining+.1),'-threads','1','-pix_fmt','rgba','-f','rawvideo','pipe:1']
+        self.plain_chain=base+tail
+        used=base+(","+native if native else "")+tail
+        self.proc=spawn(self.cmd0+['-vf',used]+self.cmd1,stdout=subprocess.PIPE,
+                        cwd=self.cwd)
+        self.last=None;self.last_bytes=None;self.done=False
 
     def next_image(self):
         from PySide6.QtGui import QImage
         if self.done:return self.last
-        data=read_exact(self.proc.stdout,self.w*self.h*4)
-        if len(data)!=self.w*self.h*4:
-            code=wait(self.proc);self.done=True
-            if code!=0 or self.last is None:
-                raise RuntimeError('Video decoder did not produce a frame.')
+        size=self.w*self.h*4
+        data=read_exact(self.proc.stdout,size)
+        if len(data)!=size:
+            code=wait(self.proc)
+            if self.native_applied and self.last is None:
+                # Older FFmpeg builds may list a filter but refuse the
+                # requested pixel format. Restart before emitting any frames
+                # with the exact, tiled CPU path; never lose the adjustments.
+                print("Native adjustment unavailable; using CPU adjustment renderer",file=sys.stderr,flush=True)
+                self.native_applied=False
+                self.proc=spawn(self.cmd0+['-vf',self.plain_chain]+self.cmd1,
+                                stdout=subprocess.PIPE)
+                data=read_exact(self.proc.stdout,size)
+                if len(data)!=size:
+                    kill(self.proc)
+                    raise RuntimeError('Video decoder did not produce a frame.')
+            else:
+                self.done=True
+                if code!=0 or self.last is None:
+                    raise RuntimeError('Video decoder did not produce a frame.')
+                return self.last
+        # Detect EXACT duplicates only. Optical-flow output and actual moving
+        # frames are never dropped; the output still contains every CFR frame.
+        if self.last_bytes is not None and data==self.last_bytes:
             return self.last
+        self.last_bytes=data
         self.last=QImage(data,self.w,self.h,self.w*4,QImage.Format.Format_RGBA8888).copy()
         return self.last
 
@@ -94,7 +138,50 @@ class FrameReader:
     def close(self):kill(self.proc)
 
 
+class CacheReadError(RuntimeError):pass
+
+
+class CachedFrameReader:
+    """A ready cache is already graded, retimed, scaled and CFR-sampled."""
+    def __init__(self,job,info):
+        self.w,self.h=int(info["width"]),int(info["height"])
+        self.opaque=info["opaque"]
+        self.native_applied=True
+        self.used=0
+        self.last=self.last_bytes=None
+        self.proc=None
+        try:
+            streams=probe(info["path"],job["ffprobe"])
+            v=next(x for x in streams if x.get("codec_type")=="video")
+            if (int(v["width"]),int(v["height"]))!=(self.w,self.h):
+                raise CacheReadError("Cache dimensions changed")
+            cmd=[job["ffmpeg"],"-hide_banner","-loglevel","error","-nostdin",
+                 "-threads","2","-i",info["path"],"-map","0:v:0","-an",
+                 "-threads","1","-pix_fmt","rgba","-f","rawvideo","pipe:1"]
+            self.proc=spawn(cmd,stdout=subprocess.PIPE)
+        except (OSError,ValueError,KeyError,StopIteration,subprocess.SubprocessError) as exc:
+            raise CacheReadError(str(exc)) from exc
+
+    def next_image(self):
+        from PySide6.QtGui import QImage
+        size=self.w*self.h*4
+        data=read_exact(self.proc.stdout,size)
+        if len(data)!=size:raise CacheReadError("Incomplete adjustment cache")
+        self.used+=1
+        if self.last_bytes is not None and data==self.last_bytes:return self.last
+        self.last_bytes=data
+        self.last=QImage(data,self.w,self.h,self.w*4,QImage.Format.Format_RGBA8888).copy()
+        return self.last
+
+    def close(self):kill(self.proc)
+
+
 def render_video(job,output):
+    with tempfile.TemporaryDirectory(prefix="videoeditor-export-") as folder:
+        return _render_video(job,output,folder)
+
+
+def _render_video(job,output,folder):
     project=job['project'];options=normalized_options(job.get('options'));fps=options['fps']
     # Use the exact global frame clock for edited clips and sub-frame cuts.
     # Pure frame-aligned clips still use the faster native FFmpeg pipeline.
@@ -116,8 +203,8 @@ def render_video(job,output):
     from widgets.text_overlay import TextOverlay
     from widgets.caption_renderer import CaptionRenderer
     from widgets.image_overlay import ImageOverlay
-    from widgets.preview_filter import ColourProcessor
-    import numpy as np
+    from engine.export_acceleration import NativeAdjustmentCache,FrameAdjuster
+    from engine.render_cache import make_spec,lookup,profile_for_export,adjusted_clip,render_seed
     app=QApplication.instance() or QApplication([])
     for path in job.get('fonts',[]):
         if QFontDatabase.addApplicationFont(path)==-1:print('Could not load font: '+path,file=sys.stderr)
@@ -133,6 +220,14 @@ def render_video(job,output):
         def width(self):return w
         def height(self):return h
     surface=Surface();readers={}
+    acceleration=NativeAdjustmentCache(job['ffmpeg'],folder,
+        enabled=composite and any(adjusted_clip(c) for c in main))
+    export_profile=profile_for_export(options,job.get("optical",False))
+    use_cache=job.get("use_render_cache",True)
+    cache_dir=job.get("render_cache_dir")
+    total_adjusted=sum(adjusted_clip(c) for c in main)
+    cache_hits=0
+    print(f"EXPORT_CACHE=0/{total_adjusted}",flush=True)
     def frame_for(item,t):
         uid=item['id']
         if uid not in readers:readers[uid]=FrameReader(job,item,t,fps,(W,H))
@@ -156,65 +251,120 @@ def render_video(job,output):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         return painter
-    def adjusted(frame,settings):
-        if not any(settings.values()):return frame
-        result=frame.copy()
-        bits=result.bits()
-        if hasattr(bits,'setsize'):bits.setsize(result.sizeInBytes())
-        rgba=np.frombuffer(bits,dtype=np.uint8,count=result.sizeInBytes()).reshape(result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
-        colour.process(rgba,settings)
-        return result
-    colour=ColourProcessor()
-    # Repeatable film grain for repeatable export, while preview remains live.
-    colour.rng=np.random.default_rng(3401)
+    adjuster=FrameAdjuster()
     last_sig=None;main_idx=-1;main_reader=None;still=None
+    reader_first_t=0.
+    still_opaque=False;graphics_bounds=None
+    from core.adjustments import DEFAULT_VIDEO
+    def identity(settings):
+        return all(v==DEFAULT_VIDEO.get(k) for k,v in settings.items())
+    def paint_graphics(painter):
+        if graphics_bounds is not None:
+            painter.drawImage(graphics_bounds,graphics,graphics_bounds)
     proc=spawn(cmd,stdin=subprocess.PIPE)
     try:
         for frame in range(math.ceil(duration_ms(project)*fps/1000)):
             t=frame*1000/fps
-            texts=[i for k,i in visual if k=='text' and i['start']<=t<i['start']+i['duration']]
-            overlays=[i for k,i in visual if k=='overlay' and i['start']<=t<i['start']+i['duration']]
-            # Repair old overlay metadata on a render-only copy.
-            overlays=[{**i,'media_type':media_kind(i)} for i in overlays]
-            active={i['id'] for i in overlays if i.get('media_type')=='video'}
-            for uid in list(readers):
-                if uid not in active:readers.pop(uid).close()
-            image_renderer.update(project,t,active=overlays,order=order)
-            text_renderer.update(project,t,active=texts,order=order)
-            caption_renderer.update(project,t,active=texts)
-            sig=(tuple(i['id'] for i in texts),tuple(i['id'] for i in overlays),signature(surface.scene_obj))
-            if sig!=last_sig:
-                graphics.fill(Qt.GlobalColor.transparent)
-                painter=painter_for(graphics)
-                surface.scene_obj.render(painter,dst,src,Qt.AspectRatioMode.IgnoreAspectRatio);painter.end()
-                last_sig=sig
+            if visual:
+                texts=[i for k,i in visual if k=='text' and i['start']<=t<i['start']+i['duration']]
+                overlays=[i for k,i in visual if k=='overlay' and i['start']<=t<i['start']+i['duration']]
+                overlays=[{**i,'media_type':media_kind(i)} for i in overlays]
+                active={i['id'] for i in overlays if i.get('media_type')=='video'}
+                for uid in list(readers):
+                    if uid not in active:readers.pop(uid).close()
+                image_renderer.update(project,t,active=overlays,order=order)
+                text_renderer.update(project,t,active=texts,order=order)
+                caption_renderer.update(project,t,active=texts)
+                sig=(tuple(i['id'] for i in texts),tuple(i['id'] for i in overlays),signature(surface.scene_obj))
+                if sig!=last_sig:
+                    graphics.fill(Qt.GlobalColor.transparent)
+                    graphics_bounds=None
+                    if texts or overlays:
+                        painter=painter_for(graphics)
+                        surface.scene_obj.render(painter,dst,src,Qt.AspectRatioMode.IgnoreAspectRatio);painter.end()
+                        # Blend only the occupied graphics rectangle, with a
+                        # small antialiasing margin. Captions rarely cover the
+                        # entire HD frame, so don't composite millions of
+                        # transparent pixels for every output frame.
+                        bounds=surface.scene_obj.itemsBoundingRect()
+                        x0=max(0,math.floor(bounds.left()*W/w)-2)
+                        y0=max(0,math.floor(bounds.top()*H/h)-2)
+                        x1=min(W,math.ceil(bounds.right()*W/w)+2)
+                        y1=min(H,math.ceil(bounds.bottom()*H/h)+2)
+                        if x1>x0 and y1>y0:graphics_bounds=QRectF(x0,y0,x1-x0,y1-y0)
+                    last_sig=sig
+            rendered=graphics
             if composite:
-                image.fill(Qt.GlobalColor.black)
-                # Seek monotonically by timeline frame, including non-frame-aligned cuts.
-                target=main_idx
-                if target<0:target=0
+                # Same global timeline clock, including sub-frame cuts.
+                target=max(0,main_idx)
                 while target<len(main) and t>=main[target]['start']+main[target]['duration']:target+=1
                 if target!=main_idx:
                     if main_reader:main_reader.close();main_reader=None
-                    still=None;main_idx=target
+                    still=None;main_idx=target;still_opaque=False
                     if main_idx<len(main):
                         c=main[main_idx];path=resolved_clip(c,strict=True)[0]
+                        reader_first_t=t
+                        adjuster.reset(render_seed(c))
                         if Path(path).suffix.lower() in IMAGE_EXT:
                             still=QImage(path)
                             if still.isNull():raise ValueError('Could not read image: '+path)
+                            still_opaque=not still.hasAlphaChannel()
                             still=still.convertToFormat(QImage.Format.Format_RGBA8888)
                             if still.width()>W or still.height()>H:
                                 still=still.scaled(W,H,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
-                        else:main_reader=FrameReader(job,c,t,fps,(W,H),main=True)
-                painter=painter_for(image)
+                        else:
+                            info=lookup(make_spec(project,c,c["start"],export_profile),cache_dir) if use_cache else None
+                            if info:
+                                try:
+                                    main_reader=CachedFrameReader(job,info)
+                                    cache_hits+=1
+                                    print(f"EXPORT_CACHE={cache_hits}/{total_adjusted}",flush=True)
+                                except CacheReadError:
+                                    main_reader=None
+                            if main_reader is None:
+                                main_reader=FrameReader(job,c,t,fps,(W,H),main=True,acceleration=acceleration)
+                im=None;settings={};opaque=False
                 if main_idx<len(main):
                     c=main[main_idx]
-                    raw=still if still is not None else main_reader.next_image()
+                    if still is not None:raw=still
+                    else:
+                        try:raw=main_reader.next_image()
+                        except CacheReadError:
+                            # Corrupt or evicted cache: use original media.
+                            # Rebuild at the same first-frame clock, consuming
+                            # the already exported frames (including grain/keyframes).
+                            used=main_reader.used
+                            main_reader.close()
+                            cache_hits=max(0,cache_hits-1)
+                            print(f"EXPORT_CACHE={cache_hits}/{total_adjusted}",flush=True)
+                            print("Adjustment cache unreadable; rendering from original",file=sys.stderr,flush=True)
+                            main_reader=FrameReader(job,c,reader_first_t,fps,(W,H),main=True,acceleration=acceleration)
+                            adjuster.reset(render_seed(c))
+                            for n in range(used):
+                                skipped=main_reader.next_image()
+                                if not main_reader.native_applied:
+                                    adjuster.image(skipped,evaluate_group(c,"adjustments",
+                                        max(0,reader_first_t+n*1000/fps-c["start"])))
+                            raw=main_reader.next_image()
                     local=max(0,t-c['start'])
                     settings=evaluate_group(c,'video',local)
                     adjustments=evaluate_group(c,'adjustments',local)
-                    im=adjusted(raw,adjustments)
-                    if not im.isNull():
+                    im=raw if (main_reader is not None and main_reader.native_applied) else adjuster.image(raw,adjustments)
+                    opaque=still_opaque if still is not None else main_reader.opaque
+                direct=(im is not None and not im.isNull() and opaque and identity(settings)
+                        and im.width()==W and im.height()==H)
+                if direct:
+                    # With no transform, no letterboxing and opaque video,
+                    # avoid a full QPainter render / fill for the main frame.
+                    if graphics_bounds is None:rendered=im
+                    else:
+                        rendered=im.copy()
+                        painter=painter_for(rendered)
+                        paint_graphics(painter);painter.end()
+                else:
+                    image.fill(Qt.GlobalColor.black)
+                    painter=painter_for(image)
+                    if im is not None and not im.isNull():
                         factor=min(W/im.width(),H/im.height())
                         iw,ih=im.width()*factor,im.height()*factor
                         painter.save()
@@ -224,9 +374,10 @@ def render_video(job,output):
                         painter.setOpacity(max(0,min(1,settings.get('opacity',100)/100)))
                         painter.drawImage(QRectF(-iw/2,-ih/2,iw,ih),im)
                         painter.restore()
-                painter.drawImage(dst,graphics);painter.end()
-            bits=image.constBits()
-            if hasattr(bits,'setsize'):bits.setsize(image.bytesPerLine()*H)
+                    paint_graphics(painter);painter.end()
+                    rendered=image
+            bits=rendered.constBits()
+            if hasattr(bits,'setsize'):bits.setsize(rendered.bytesPerLine()*H)
             proc.stdin.write(bits)
         proc.stdin.close()
         return wait(proc)

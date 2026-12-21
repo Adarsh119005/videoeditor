@@ -468,6 +468,21 @@ class Canvas(QWidget):
         text = p.fontMetrics().elidedText(name,Qt.TextElideMode.ElideRight,max(0,int(text_rect.width())))
         p.drawText(text_rect,Qt.AlignVCenter|Qt.AlignLeft,text)
 
+        # A thin colour strip reports derived adjustment cache progress,
+        # independent of thumbnails, selection, mute and actual source media.
+        if kind=="video" and not ghost:
+            state=getattr(self,"render_cache_states",{}).get(clip.get("id"))
+            if state:
+                kind_state,fraction=state
+                strip=QRectF(inner.left(),max(inner.top(),inner.bottom()-3),inner.width(),3)
+                p.fillRect(strip,QColor("#363936"))
+                if kind_state=="ready":
+                    p.fillRect(strip,QColor("#60C78A"))
+                elif kind_state in ("rendering","paused"):
+                    p.fillRect(QRectF(strip.left(),strip.top(),strip.width()*max(0.,min(1.,fraction)),3),
+                               QColor("#EBC451"))
+                elif kind_state=="failed":
+                    p.fillRect(strip,QColor("#B16A63"))
         # Keep keyframe diamonds readable against the thumbnail/waveform.
         if not ghost:
             p.setPen(QPen(QColor("#171717"),1));p.setBrush(QColor("#EBC451"))

@@ -1,5 +1,6 @@
 from PySide6.QtWidgets import QMenu
 from engine.layer_audio import LayerAudio
+from engine.audio_device import device_id
 from core.tracks import add_item
 from copy import deepcopy
 from time import monotonic
@@ -9,11 +10,11 @@ from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QTextEdit, QPlainT
 from core.tracks import ensure_tracks, find_free_track, text_edit_bounds
 import json
 from pathlib import Path
-from PySide6.QtCore import Qt,Signal,QTimer,QUrl,QSize,QMimeData
-from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QLineEdit,QMessageBox,QFileDialog,QListWidget,QSlider)
+from PySide6.QtCore import Qt,Signal,QTimer,QUrl,QSize
+from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QLabel,QPushButton,QLineEdit,QMessageBox,QFileDialog,QSlider)
 from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtGui import QDrag
 from widgets.icons import get_icon
+from widgets.media_library import MediaList
 from PySide6.QtWidgets import QScrollArea
 from theme import ACCENT
 from config import AUTOSAVE_INTERVAL
@@ -68,11 +69,6 @@ from engine.transcription_worker import (
 
 from core.captions import create_captions
 
-class MediaList(QListWidget):
-    def startDrag(self, actions):
-        if self.currentRow()<0:return
-        mime=QMimeData();mime.setData('application/x-editor-media',str(self.currentRow()).encode());drag=QDrag(self);drag.setMimeData(mime);drag.exec(Qt.CopyAction)
-
 class EditorWindow(QMainWindow):
 
     returnHome = Signal()
@@ -96,12 +92,22 @@ class EditorWindow(QMainWindow):
         self.project.setdefault("fps", 30)
         self.name=QLineEdit(project['name']);self.name.editingFinished.connect(self.rename);bar.addWidget(self.name);bar.addStretch()
         self.saved=QLabel('Saved');bar.addWidget(self.saved)
+        self.cache_button=QPushButton("Render cache")
+        self.cache_button.setMinimumWidth(145)
+        bar.addWidget(self.cache_button)
         self.export_button = QPushButton("↑  Export")
         self.export_button.setMinimumSize(100, 34)
         self.export_button.setStyleSheet("QPushButton {background:#EBC451;color:#171717;font-weight:bold;border-radius:6px;padding:6px 14px;} QPushButton:hover {background:#FFDA70;}")
         self.export_button.clicked.connect(self.open_export)
         bar.addWidget(self.export_button)
         self.engine=Playback(project,self)
+        self.audio_output_button = QPushButton("Audio output")
+        self.audio_output_menu = QMenu(self.audio_output_button)
+        self.audio_output_button.setMenu(self.audio_output_menu)
+        bar.insertWidget(bar.indexOf(self.cache_button), self.audio_output_button)
+        self.audio_output_menu.aboutToShow.connect(self.populate_audio_outputs)
+        self.engine.audio_router.changed.connect(self.refresh_audio_output_label)
+        self.refresh_audio_output_label()
         self.layer_audio = LayerAudio(self.engine)
         self.video_overlays=VideoOverlays(self.engine)
         self.text_overlays = [
@@ -393,6 +399,7 @@ class EditorWindow(QMainWindow):
         tools.addWidget(self.overlay_button)
         tools.addStretch();tools.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Horizontal);zoom.setRange(10,300);zoom.setValue(60);zoom.setFixedWidth(120);tools.addWidget(zoom)
         self.timeline=Timeline(project);self.timeline.canvas.setContextMenuPolicy(Qt.CustomContextMenu);self.timeline.canvas.customContextMenuRequested.connect(self.timeline_menu);bl.addWidget(self.timeline,1);zoom.valueChanged.connect(self.timeline.set_zoom)
+        self.library.set_media_cache(self.timeline.canvas.media_cache)
         # Each inspector resolves current timeline IDs at edit time, not
         # whichever clip happens to be visible at the playhead.
         for kind, panel in (("video",self.inspector),("text",self.text_inspector),
@@ -421,7 +428,40 @@ class EditorWindow(QMainWindow):
         self.setup_edit_shortcuts()
         self.engine.changed.connect(self.on_time);self.engine.error.connect(lambda s:self.saved.setText('Playback: '+s))
         self.refresh_library();self.engine.seek(int(project.get('playhead',0)*1000),False)
+        from widgets.render_cache import RenderCacheController
+        self.render_cache=RenderCacheController(self,self.cache_button)
         self.timer=QTimer(self);self.timer.setInterval(AUTOSAVE_INTERVAL);self.timer.timeout.connect(self.save);self.timer.start()
+    def refresh_audio_output_label(self):
+        router = self.engine.audio_router
+        current = router.current.description() or "No output device"
+        mode = "System default" if router.preferred is None else "Selected device"
+        self.audio_output_button.setToolTip(
+            f"Preview audio • {mode}: {current}\n"
+            "Choose speakers, headphones or Bluetooth. System default follows Windows."
+        )
+
+    def populate_audio_outputs(self):
+        router = self.engine.audio_router
+        router.refresh()
+        menu = self.audio_output_menu
+        menu.clear()
+        name = router.system_default.description() or "No output device"
+        action = menu.addAction(f"System default ({name})")
+        action.setCheckable(True)
+        action.setChecked(router.preferred is None)
+        action.triggered.connect(lambda checked=False: router.select_device(None))
+        if router.devices:
+            menu.addSeparator()
+            for device in router.devices:
+                key = device_id(device)
+                action = menu.addAction(device.description())
+                action.setCheckable(True)
+                action.setChecked(router.preferred == key)
+                action.triggered.connect(lambda checked=False, k=key: router.select_device(k))
+        else:
+            action = menu.addAction("No audio output devices found")
+            action.setEnabled(False)
+
     def toggle_track_mute(self, track_id):
         # Clicking a track header is independent of clip selection/playhead.
         track = next((t for t in ensure_tracks(self.project) if t.get("id") == track_id), None)
@@ -590,6 +630,7 @@ class EditorWindow(QMainWindow):
             False
         )
     def inspector_changed(self, group, key, value):
+        if hasattr(self,"render_cache"):self.render_cache.note_activity()
         self.saved.setText("Unsaved changes")
         targets=self.selected_objects("video")
         if not targets:
@@ -883,6 +924,7 @@ class EditorWindow(QMainWindow):
         self.layer_audio.sync()
 
     def preview_tick(self):
+        if hasattr(self,"render_cache"):self.render_cache.sync_busy()
         self.update_preview_load_state()
         if monotonic() >= getattr(self,"_next_preview_metrics",0.):
             self._last_preview_metrics=self.engine.active.widget.preview_metrics()
@@ -936,8 +978,10 @@ class EditorWindow(QMainWindow):
 
     def update_preview_load_state(self):
         if hasattr(self,"timeline"):
+            cache=getattr(self,"render_cache",None)
             self.timeline.canvas.media_cache.set_suspended(
-                self.engine.want_play or self.engine.proxies.working())
+                self.engine.want_play or self.engine.proxies.working()
+                or bool(cache and cache.rendering))
 
     def on_proxy_working(self, _working):
         self.refresh_preview_status()
@@ -1428,7 +1472,7 @@ class EditorWindow(QMainWindow):
         if row < 0: return
         menu = QMenu(self)
         remove = menu.addAction("Delete Media")
-        if menu.exec(self.library.mapToGlobal(pos)) == remove:
+        if menu.exec(self.library.viewport().mapToGlobal(pos)) == remove:
             self.remove_media(row)
 
     def remove_media(self, row):
@@ -1466,13 +1510,13 @@ class EditorWindow(QMainWindow):
             self.finish_bulk_edit()
 
     def refresh_library(self):
-        self.library.clear();self.library.addItems([{'audio':'♫ ','image':'▧ ','video':'▶ '}.get(media_kind(m),'')+m['name'] for m in self.project['media']])
+        self.library.set_media(self.project['media'])
     def add_clip(self):
         i=self.library.currentRow()
-        if i<0: return
+        if not 0<=i<len(self.project["media"]): return
         self.drop_media(i,self.engine.t if media_kind(self.project['media'][i])=='audio' else main_duration(self.project))
     def edited(self,t):
-        self.engine.index=None
+        self.engine.invalidate_timeline()
         self.engine.seek(min(t,duration(self.project)),False)
         self.timeline.refresh()
         self.timeline.canvas.select_ids({self.timeline.canvas.selection},self.timeline.canvas.selection)
@@ -1539,7 +1583,11 @@ class EditorWindow(QMainWindow):
             QMessageBox.warning(self, 'Export', 'Wait for caption generation to finish.')
             return
         self.engine.pause()
-        ExportDialog(self.project, self).exec()
+        self.render_cache.set_exporting(True)
+        try:
+            ExportDialog(self.project,self).exec()
+        finally:
+            self.render_cache.set_exporting(False)
 
     def setup_edit_shortcuts(self):
         self.clipboard_clips = []
@@ -1605,6 +1653,7 @@ class EditorWindow(QMainWindow):
         canvas.select_ids([e[0]['id'] for e in canvas.entries() if e[0].get('type')=='text'])
 
     def before_inspector_change(self,kind,key,items):
+        if hasattr(self,"render_cache"):self.render_cache.note_activity()
         # Group a continuous slider gesture / typing burst into one undo step.
         token=(kind,key,tuple(sorted(i["id"] for i in items)))
         now=monotonic()
@@ -1625,11 +1674,12 @@ class EditorWindow(QMainWindow):
         if not source: return
         target.append(deepcopy(self.project))
         state = source.pop()
-        self.project.clear(); self.project.update(state)
+        cache_settings={k:v for k,v in self.project.items() if k.startswith("render_cache_")}
+        self.project.clear(); self.project.update(state);self.project.update(cache_settings)
         self.finish_bulk_edit()
 
     def finish_bulk_edit(self):
-        self.engine.pause()
+        self.engine.invalidate_timeline()
         self.refresh_library()
         self.timeline.canvas.select_ids(set())
         self.text_inspector.item = None
@@ -1638,7 +1688,6 @@ class EditorWindow(QMainWindow):
         self.audio_inspector.items=[]
         self.overlay_inspector.item=None
         self.overlay_inspector.items=[]
-        self.engine.index = None
         self.engine.seek(min(self.engine.t,duration(self.project)),False)
         self.timeline.refresh()
         self.update_text_preview()
@@ -1765,7 +1814,8 @@ class EditorWindow(QMainWindow):
             )
             event.ignore()
             return
-        self.engine.pause();self.project['name']=self.name.text().strip() or self.project['name']
+        self.engine.pause(refresh_proxy=False);self.project['name']=self.name.text().strip() or self.project['name']
         if not self.save():event.ignore();QMessageBox.warning(self,'Save failed','Could not save project');return
+        self.render_cache.close()
         self.video_overlays.stop();self.layer_audio.stop();self.text_timer.stop();self.timer.stop();self.current=None;self.queue.clear();self.probe.stop();self.timeline.canvas.media_cache.close();self.engine.stop();event.accept()
         if not self._closing:self._closing=True;self.returnHome.emit()

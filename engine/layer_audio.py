@@ -35,6 +35,8 @@ class AudioSlot:
         self.output.setVolume(0.7)
         self.output.setMuted(True)
         self.player.setAudioOutput(self.output)
+        self.router = owner.engine.audio_router
+        self.router.register(self.output)
         self.player.errorOccurred.connect(
             lambda error, message: owner.engine.error.emit(
                 "Audio: " + message
@@ -60,6 +62,7 @@ class AudioSlot:
         self.output.setMuted(True)
         self.player.stop()
         self.player.setSource(QUrl())
+        self.router.unregister(self.output)
         self.player.deleteLater()
         self.output.deleteLater()
 

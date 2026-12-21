@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLabe
     QPushButton,QCheckBox,QComboBox,QProgressBar,QFileDialog,QMessageBox,QFrame,QScrollArea,QWidget)
 from engine.export_video import (validate,duration_ms,layers,output_size,video_bitrate,
                                  normalized_options,RESOLUTIONS,FPS_OPTIONS)
+from engine.render_cache import profile,profile_for_export,summary,RENDER_DIR,label
 try:from core.text_styles import LOADED_FONTS
 except ImportError:LOADED_FONTS=[]
 
@@ -39,6 +40,11 @@ class ExportDialog(QDialog):
     def __init__(self,project,parent=None):
         super().__init__(parent)
         self.project=deepcopy(project);self.setWindowTitle("Export project")
+        self.cache_controller=getattr(parent,"render_cache",None)
+        self.cache_directory=self.cache_controller.directory if self.cache_controller else RENDER_DIR
+        self.cache_profile=profile(project.get("render_cache_profile"))
+        self._cache_summary_key=None
+        self._cache_summary=(0,0)
         self.resize(790,640);self.setMinimumSize(690,530);self.setStyleSheet(STYLE)
         self.phase='idle';self.cancelled=False;self.job=None;self.targets=[];self.temps=[];self.stage=1;self.stage_count=1
         root=QVBoxLayout(self);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
@@ -82,16 +88,26 @@ class ExportDialog(QDialog):
         self.video_card=video
         heading=QLabel("Video settings");heading.setStyleSheet("font-weight:600;color:#f0f1ed;");v.addWidget(heading)
         self.video_options=QWidget();vf=QFormLayout(self.video_options);vf.setContentsMargins(0,0,0,0);vf.setSpacing(7)
-        self.resolution=self.combo([(str(x)+"p",x) for x in RESOLUTIONS],1080);vf.addRow("Resolution",self.resolution)
+        self.resolution=self.combo([(str(x)+"p",x) for x in RESOLUTIONS],self.cache_profile["resolution"]);vf.addRow("Resolution",self.resolution)
         self.bitrate=self.combo([("Smaller file","compact"),("Recommended","recommended"),("Higher quality","high")],"recommended");vf.addRow("Bit rate",self.bitrate)
         self.codec=self.combo([("H.264 (AVC)","h264"),("H.265 (HEVC)","h265")],"h264");vf.addRow("Codec",self.codec)
         self.format=self.combo([("MP4","mp4"),("MOV","mov"),("MKV","mkv")],"mp4");vf.addRow("Container",self.format)
-        self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],60);vf.addRow("Frame rate",self.fps)
-        self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");vf.addRow(self.hq_scale)
-        self.optical=QCheckBox("Optical Flow (60 fps)");vf.addRow(self.optical)
-        self.flow_quality=self.combo([("Fast","fast"),("Fastest (540p motion)","fastest"),("High quality (slow)","quality")],"fast")
+        self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],self.cache_profile["fps"]);vf.addRow("Frame rate",self.fps)
+        self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");self.hq_scale.setChecked(self.cache_profile["hq_scale"]);vf.addRow(self.hq_scale)
+        self.optical=QCheckBox("Optical Flow (60 fps)");self.optical.setChecked(bool(self.cache_profile["optical"]));vf.addRow(self.optical)
+        self.flow_quality=self.combo([("Fast","fast"),("Fastest (540p motion)","fastest"),("High quality (slow)","quality")],self.cache_profile["optical"] or "fast")
         vf.addRow("Motion quality",self.flow_quality)
         color=QLabel("Rec. 709 SDR");color.setStyleSheet("color:#9ea7a5;");vf.addRow("Color space",color)
+        self.use_cache=QCheckBox("Use ready adjustment cache");self.use_cache.setChecked(True)
+        self.use_cache.setToolTip("Reuse lossless adjusted frames when resolution, FPS, scaling and motion settings match. Missing clips render normally.")
+        vf.addRow(self.use_cache)
+        self.cache_hint=QLabel("");self.cache_hint.setWordWrap(True)
+        self.cache_hint.setStyleSheet("color:#a5aeac;font-size:11px;")
+        vf.addRow(self.cache_hint)
+        self.prepare_cache=QPushButton("Prepare cache for these settings")
+        self.prepare_cache.setToolTip("Return to the editor and render adjusted clips in the background for these export settings.")
+        self.prepare_cache.clicked.connect(self.prepare_adjustment_cache)
+        vf.addRow(self.prepare_cache)
         v.addWidget(self.video_options)
         body.addWidget(video)
         audio=QFrame();audio.setObjectName("exportCard");a=QVBoxLayout(audio);a.setContentsMargins(12,10,12,10)
@@ -110,7 +126,7 @@ class ExportDialog(QDialog):
         self.cancel=QPushButton("Close");self.cancel.clicked.connect(self.stop);footer.addWidget(self.cancel)
         self.go=QPushButton("Export");self.go.setObjectName("exportPrimary");self.go.clicked.connect(self.start_or_open);footer.addWidget(self.go);root.addLayout(footer)
         self.controls=(self.name,self.folder,self.browse_button,self.video,self.audio,self.video_options,self.audio_options)
-        for widget in (self.video,self.audio,self.optical,self.hq_scale):widget.toggled.connect(self.update_options)
+        for widget in (self.video,self.audio,self.optical,self.hq_scale,self.use_cache):widget.toggled.connect(self.update_options)
         for widget in (self.resolution,self.bitrate,self.codec,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality):
             widget.currentIndexChanged.connect(self.update_options)
         self.name.textChanged.connect(self.update_options)
@@ -129,6 +145,16 @@ class ExportDialog(QDialog):
             codec=self.codec.currentData(),format=self.format.currentData(),bitrate=self.bitrate.currentData(),
             audio_format=self.audio_format.currentData(),audio_bitrate=self.audio_bitrate.currentData(),
             hq_scale=self.hq_scale.isChecked()))
+    def selected_cache_profile(self):
+        optical=self.flow_quality.currentData() if self.fps.currentData()==60 and self.optical.isChecked() else False
+        return profile_for_export(self.options(),optical)
+
+    def prepare_adjustment_cache(self):
+        if self.phase!="idle" or self.cache_controller is None:return
+        self.cache_controller.set_profile(self.selected_cache_profile())
+        self.cache_controller.render_all()
+        self.reject()
+
     def update_options(self,*_):
         idle=self.phase=='idle'
         self.video_card.setVisible(self.video.isChecked())
@@ -143,6 +169,16 @@ class ExportDialog(QDialog):
         # when the audio section is disabled.
         self.go.setEnabled(idle and (self.video.isChecked() or self.audio.isChecked()) or self.phase=='done')
         o=self.options();seconds=duration_ms(self.project)/1000;kbps=0;lines=[]
+        selected=self.selected_cache_profile()
+        key=tuple(selected.items())
+        if key!=self._cache_summary_key:
+            self._cache_summary=summary(self.project,selected,self.cache_directory)
+            self._cache_summary_key=key
+        ready,count=self._cache_summary
+        self.cache_hint.setText(f"{ready}/{count} adjusted video clips cached for {label(selected)}. "
+                                + ("Remaining clips render normally." if ready<count else ""))
+        self.prepare_cache.setEnabled(idle and self.video.isChecked() and self.cache_controller is not None and ready<count)
+        self.use_cache.setEnabled(idle and self.video.isChecked() and count>0)
         if self.video.isChecked():
             w,h=output_size(self.project,o);vb=video_bitrate(self.project,o);kbps+=vb+o['audio_bitrate']
             lines.append(f"Video\n{w} × {h} • {o['fps']} fps\n{o['codec'].upper()} / {o['format'].upper()}\n~{vb/1000:.1f} Mbps")
@@ -198,7 +234,8 @@ class ExportDialog(QDialog):
             self.job=folder/('.export-'+uid+'.json')
             optical=self.flow_quality.currentData() if video and o['fps']==60 and self.optical.isChecked() else False
             self.job.write_text(json.dumps(dict(project=self.project,outputs=[dict(mode=mode,path=str(path)) for (mode,_),path in zip(requested,self.temps)],
-                ffmpeg=ffmpeg,ffprobe=ffprobe,optical=optical,options=o,preview_size=self.preview_size,fonts=list(LOADED_FONTS)),ensure_ascii=False),encoding='utf-8')
+                ffmpeg=ffmpeg,ffprobe=ffprobe,optical=optical,options=o,preview_size=self.preview_size,fonts=list(LOADED_FONTS),
+                use_render_cache=self.use_cache.isChecked(),render_cache_dir=str(self.cache_directory)),ensure_ascii=False),encoding='utf-8')
         except Exception as error:
             self.cleanup();QMessageBox.warning(self,"Export",str(error));return
         self.cancelled=False;self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
@@ -213,6 +250,11 @@ class ExportDialog(QDialog):
                 try:
                     ratio,mode=line.split('=',1)[1].split(':',1);self.stage,self.stage_count=map(int,ratio.split('/'))
                     self.status.setText(f"Exporting {mode} ({self.stage}/{self.stage_count})…")
+                except ValueError:pass
+            elif line.startswith("EXPORT_CACHE="):
+                try:
+                    n,total=map(int,line.split("=",1)[1].split("/"))
+                    if total:self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | Reused cache: {n}/{total}")
                 except ValueError:pass
             elif line.startswith('out_time_us='):
                 try:

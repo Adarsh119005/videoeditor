@@ -1,0 +1,308 @@
+"""Export-only colour acceleration. Original preview and project data unchanged.
+
+Static colour/contrast and sharpening can run in the native decoder. The
+high-resolution LUT samples the same curves as widgets.preview_filter.
+Complex spatial or animated adjustments use a cache-friendly tiled renderer.
+"""
+from pathlib import Path
+import hashlib
+import subprocess
+import numpy as np
+
+from core.adjustments import DEFAULT_ADJUSTMENTS
+
+
+def strengths(settings):
+    def g(key,lo=-100.,hi=100.):
+        return max(lo,min(hi,float(settings.get(key,0))))/100.
+    return (g("temperature"),g("tint"),g("exposure"),g("contrast"),
+            g("highlights"),g("brilliance"),g("saturation"),
+            g("sharpen",0.,150.),g("clarity",0.),g("fade",0.),
+            g("particles",0.),g("vignette"))
+
+
+def gains(temp,tint,exp,contrast,sat,fade):
+    sg=(1.+sat)**2 if sat<0 else 1.+1.85*sat
+    cg=1.+1.65*contrast if contrast>=0 else .06+.94*(1.+contrast)**1.45
+    return sg,cg,1.-fade*.55,fade*.30
+
+
+def channel_curves(v,temp,tint,exp,cg):
+    # Keep the same order and float32 precision as the preview renderer.
+    v=v+np.asarray([temp*.20+tint*.09,-tint*.18,-temp*.20+tint*.09],dtype=np.float32)
+    v*=2.**(exp*1.65)
+    v=(v-.5)*cg+.5
+    return np.clip(v,0.,1.)
+
+
+def tone_rgb(rgb,highlights,brilliance,sat,sg):
+    def lum():
+        return rgb[...,0:1]*.2126+rgb[...,1:2]*.7152+rgb[...,2:3]*.0722
+    if highlights:
+        y=lum();rgb+=(y*y)*highlights*.48
+    if brilliance:rgb+=(1.-lum())**2*brilliance*.36
+    if sat:
+        gray=lum()
+        rgb*=sg
+        gray*=1.-sg
+        rgb+=gray
+    np.clip(rgb,0.,1.,out=rgb)
+    return rgb
+
+
+def write_cube(path,settings,size=65):
+    """R varies fastest, then G, B as required by the .cube format."""
+    temp,tint,exp,contrast,highlights,brilliance,sat,_,_,fade,_,_=strengths(settings)
+    sg,cg,fg,fl=gains(temp,tint,exp,contrast,sat,fade)
+    v=np.linspace(0,1,size,dtype=np.float32)
+    b,g,r=np.meshgrid(v,v,v,indexing="ij")
+    rgb=np.stack((r,g,b),axis=-1).reshape(-1,3)
+    rgb=channel_curves(rgb,temp,tint,exp,cg)
+    tone_rgb(rgb,highlights,brilliance,sat,sg)
+    # Fade is affine and commutes with the normalized sharpen kernel.
+    if fade:
+        rgb*=fg;rgb+=fl
+    # FFmpeg's native interpolator evaluates this dense LUT in RGB.
+    with open(path,"w",encoding="ascii",newline="\n") as out:
+        out.write(f"LUT_3D_SIZE {size}\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n")
+        np.savetxt(out,rgb,fmt="%.7f %.7f %.7f")
+
+
+class NativeAdjustmentCache:
+    """Small on-disk filter definitions, shared across identically edited clips."""
+    def __init__(self,ffmpeg,directory,enabled=True):
+        self.directory=Path(directory)
+        self.cache={}
+        self.enabled=enabled
+        self.supports_lut=False
+        self.supports_sharpen=False
+        if enabled:
+            try:
+                p=subprocess.run([ffmpeg,"-hide_banner","-filters"],capture_output=True,
+                                 text=True,timeout=12,
+                                 creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                info=p.stdout
+                self.supports_lut=p.returncode==0 and " lut3d " in info
+                self.supports_sharpen=p.returncode==0 and " convolution " in info
+            except (OSError,subprocess.SubprocessError):
+                pass
+
+    def filter_for(self,item):
+        if not self.supports_lut:return None
+        if any(item.get("keyframes",{}).get("adjustments",{}).values()):return None
+        settings=item.get("adjustments",{})
+        if not any(settings.values()):return None
+        if any(k not in DEFAULT_ADJUSTMENTS and v for k,v in settings.items()):return None
+        temp,tint,exp,contrast,highlights,brilliance,sat,sharp,clarity,fade,particles,vignette=strengths(settings)
+        if clarity or particles or vignette or (sharp and not self.supports_sharpen):
+            return None
+        # Very steep colour-space clipping followed by a strong spatial
+        # kernel can amplify dense LUT interpolation error. Preserve these
+        # extreme combinations with the full-precision CPU renderer instead.
+        sg,cg,_,_=gains(temp,tint,exp,contrast,sat,fade)
+        slope=cg*2.**(exp*1.65)*max(1.,sg)*(1.+abs(highlights)*.96)*(1.+abs(brilliance)*.72)
+        if any((highlights,brilliance,sat)) and slope*(1.+sharp*2.75)>14.:
+            return None
+        key=tuple(strengths(settings))
+        if key in self.cache:return self.cache[key]
+        filters=[]
+        # First convert in exactly the decoded RGB space used by the Qt path.
+        filters.append("format=rgba")
+        if sharp:
+            # High precision avoids quantization before the spatial kernel.
+            filters.append("format=gbrap16le")
+        if any((temp,tint,exp,contrast,fade)) and not any((highlights,brilliance,sat)):
+            _,cg,fg,fl=gains(temp,tint,exp,contrast,sat,fade)
+            offsets=(temp*.20+tint*.09,-tint*.18,-temp*.20+tint*.09)
+            # For each channel, clipping occurs before the fade, as in preview.
+            expressions=[]
+            for channel,offset in zip("rgb",offsets):
+                e=f"clip(((val/maxval+({offset:.9g}))*{2.**(exp*1.65):.9g}-0.5)*{cg:.9g}+0.5,0,1)"
+                e=f"({e}*{fg:.9g}+{fl:.9g})*maxval"
+                expressions.append(f"{channel}='{e}'")
+            filters.append("lutrgb="+":".join(expressions))
+        elif any((temp,tint,exp,contrast,highlights,brilliance,sat,fade)):
+            name="lut_"+hashlib.sha256(repr(key).encode()).hexdigest()[:16]+".cube"
+            try:write_cube(self.directory/name,settings)
+            except (OSError,ValueError):
+                self.cache[key]=None
+                return None
+            # Safe generated relative names, even when the Windows temporary
+            # directory or user path contains spaces, drive letters or quotes.
+            filters.append(f"lut3d=file={name}:interp=trilinear")
+        if sharp:
+            n=4096
+            side=round(sharp*2.75/8.*n)
+            center=n+4*side
+            kernel=f"0 {-side} 0 {-side} {center} {-side} 0 {-side} 0"
+            divisor=f"{1/n:.12f}"
+            # GBR planar channels, not luma-only; alpha is identity.
+            conv=":".join(f"{i}m='{kernel}':{i}rdiv={divisor}" for i in range(3))
+            filters.append("convolution="+conv)
+        filters.append("format=rgba")
+        result=",".join(filters)
+        self.cache[key]=result
+        return result
+
+
+class TiledColourProcessor:
+    """Same full-resolution equations, with small working sets and exact halos.
+
+    Only clarity needs a full float RGB image. All other effects are done in
+    strips; global vignette and grain maintain their original coordinates.
+    """
+    def __init__(self,reference,rows=48):
+        self.reference=reference
+        self.rows=rows
+        self.rng=reference.rng
+        self._lut_key=None
+        self._lut=None
+        self._vignette=None
+        self._clarity_geometry=None
+        self._base=None
+
+    def _lookup(self,temp,tint,exp,contrast,cg):
+        key=(temp,tint,exp,contrast)
+        if key!=self._lut_key:
+            v=np.arange(256,dtype=np.float32)[:,None]/255.
+            self._lut=channel_curves(v,temp,tint,exp,cg)
+            self._lut_key=key
+        return self._lut
+
+    @staticmethod
+    def _tone(src,lut,neutral,highlights,brilliance,sat,sg,sharp):
+        if neutral:
+            rgb=np.moveaxis(src[...,:3],-1,0).astype(np.float32,order="C")
+            rgb*=np.float32(1./255.)
+        else:
+            rgb=np.empty((3,)+src.shape[:2],dtype=np.float32)
+            for c in range(3):rgb[c]=lut[src[...,c],c]
+        rgb=np.moveaxis(rgb,0,-1)
+        tone_rgb(rgb,highlights,brilliance,sat,sg)
+        if sharp:
+            detail=rgb*4.
+            detail[1:]-=rgb[:-1];detail[:-1]-=rgb[1:]
+            detail[:,1:]-=rgb[:,:-1];detail[:,:-1]-=rgb[:,1:]
+            detail[0]-=rgb[0];detail[-1]-=rgb[-1]
+            detail[:,0]-=rgb[:,0];detail[:,-1]-=rgb[:,-1]
+            detail*=sharp*2.75/8.
+            rgb+=detail
+        return np.moveaxis(rgb,-1,0)
+
+    def _coarse(self,base,h,w):
+        k=min(8,h,w)
+        if k<=1:
+            # Rare degenerate frames: use the exact existing small-image math.
+            return None
+        ph,pw=(-h)%k,(-w)%k
+        # Separable block mean, contiguous width reductions first. This
+        # avoids an extra padded full-resolution allocation in common
+        # 1080p footage (both dimensions divisible by eight).
+        padded=np.pad(base,((0,0),(0,ph),(0,pw)),mode="edge") if ph or pw else base
+        small=padded.reshape(3,h+ph,(w+pw)//k,k).mean(axis=3)
+        small=small.reshape(3,(h+ph)//k,k,(w+pw)//k).mean(axis=2)
+        small=np.moveaxis(small,0,-1)
+        small=self.reference.blur(self.reference.blur(small))
+        if self._clarity_geometry is None or self._clarity_geometry[0]!=(h,w,k):
+            def indices(length,count):
+                positions=np.clip((np.arange(length,dtype=np.float32)+.5)/k-.5,0.,count-1.)
+                left=positions.astype(np.intp)
+                return left,np.minimum(left+1,count-1),(positions-left).astype(np.float32)
+            self._clarity_geometry=((h,w,k),indices(w,small.shape[1]),indices(h,small.shape[0]))
+        _,(left,right,frac),(top,bottom,yfrac)=self._clarity_geometry
+        rows=np.take(small,left,axis=1)
+        other=np.take(small,right,axis=1)
+        other-=rows;other*=frac[None,:,None];rows+=other
+        return rows,top,bottom,yfrac
+
+    def _finish(self,rgb,dest,y0,y1,fg,fl,fade,particles,vignette,mask):
+        if fade:
+            rgb*=fg;rgb+=fl
+        if vignette:
+            rgb*=1.-vignette*.88*mask[y0:y1][None,:,:]
+        if particles:
+            grain=self.rng.random((y1-y0,rgb.shape[2]),dtype=np.float32)-.5
+            rgb+=grain[None,:,:]*particles*.28
+        np.clip(rgb,0.,1.,out=rgb);rgb*=255.;np.rint(rgb,out=rgb)
+        dest[y0:y1,:,:3]=np.moveaxis(rgb,0,-1).astype(np.uint8)
+
+    def process(self,rgba,settings):
+        h,w=rgba.shape[:2]
+        temp,tint,exp,contrast,highlights,brilliance,sat,sharp,clarity,fade,particles,vignette=strengths(settings)
+        if not any((highlights,brilliance,sat,sharp,clarity,particles,vignette)) or min(h,w)<=1:
+            return self.reference.process(rgba,settings)
+        sg,cg,fg,fl=gains(temp,tint,exp,contrast,sat,fade)
+        lut=self._lookup(temp,tint,exp,contrast,cg)
+        neutral=not any((temp,tint,exp,contrast))
+        mask=None
+        if vignette:
+            if self._vignette is None or self._vignette.shape!=(h,w):
+                x=np.linspace(-1.,1.,w,dtype=np.float32)[None,:]
+                y=np.linspace(-1.,1.,h,dtype=np.float32)[:,None]
+                self._vignette=np.clip((x*x+y*y-.10)/1.40,0.,1.)
+            mask=self._vignette
+        # A sharpen halo must be read before the previous strip is overwritten.
+        # Keep the original final row rather than copying the whole input.
+        halo=bool(sharp)
+        prior=None
+        base=None
+        if clarity:
+            if self._base is None or self._base.shape!=(3,h,w):
+                self._base=np.empty((3,h,w),dtype=np.float32)
+            base=self._base
+        for y0 in range(0,h,self.rows):
+            y1=min(h,y0+self.rows)
+            lo=max(0,y0-int(halo));hi=min(h,y1+int(halo))
+            strip=rgba[lo:hi]
+            if prior is not None and base is None:
+                strip=strip.copy();strip[0]=prior
+            if halo and base is None and y1<h:
+                prior=rgba[y1-1].copy()
+            rgb=self._tone(strip,lut,neutral,highlights,brilliance,sat,sg,sharp)
+            rgb=rgb[:,y0-lo:y1-lo]
+            if base is not None:base[:,y0:y1]=rgb
+            else:self._finish(rgb,rgba,y0,y1,fg,fl,fade,particles,vignette,mask)
+        if base is not None:
+            coarse=self._coarse(base,h,w)
+            if coarse is None:
+                return self.reference.process(rgba,settings)
+            rows,top,bottom,frac=coarse
+            for y0 in range(0,h,self.rows):
+                y1=min(h,y0+self.rows)
+                big=np.take(rows,top[y0:y1],axis=0)
+                other=np.take(rows,bottom[y0:y1],axis=0)
+                other-=big;other*=frac[y0:y1,None,None];big+=other
+                rgb=base[:,y0:y1]
+                rgb+=(rgb-np.moveaxis(big,-1,0))*clarity*1.45
+                self._finish(rgb,rgba,y0,y1,fg,fl,fade,particles,vignette,mask)
+
+
+class FrameAdjuster:
+    """Shared cached/direct-export frame grading, with exact duplicate reuse."""
+    def __init__(self):
+        from widgets.preview_filter import ColourProcessor
+        self.reference=ColourProcessor()
+        self.colour=TiledColourProcessor(self.reference)
+        self.last_raw=self.last_settings=self.last_adjusted=None
+
+    def reset(self,seed):
+        self.reference.rng=np.random.default_rng(seed)
+        self.colour.rng=self.reference.rng
+        self.last_raw=self.last_settings=self.last_adjusted=None
+
+    def image(self,frame,settings):
+        if not any(settings.values()):return frame
+        reusable=not settings.get("particles",0)
+        if reusable and frame is self.last_raw and settings==self.last_settings:
+            return self.last_adjusted
+        result=frame.copy()
+        bits=result.bits()
+        if hasattr(bits,"setsize"):bits.setsize(result.sizeInBytes())
+        rgba=np.frombuffer(bits,dtype=np.uint8,count=result.sizeInBytes()).reshape(
+            result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
+        self.colour.process(rgba,settings)
+        if reusable:
+            self.last_raw,self.last_settings,self.last_adjusted=frame,dict(settings),result
+        else:
+            self.last_raw=self.last_settings=self.last_adjusted=None
+        return result

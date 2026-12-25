@@ -5,6 +5,7 @@ from time import monotonic
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Qt
 from PySide6.QtGui import QImage, QTransform
+from widgets.media_blur import blur_image
 
 # Fallback dimensions when no viewport is provided, and frame-rate cap.
 # In the editor the physical preview size, not these defaults, determines
@@ -52,6 +53,13 @@ def preview_size(width, height, quality, viewport=None):
 
 class FrameReadError(RuntimeError):
     pass
+
+
+class ImageFrame:
+    def __init__(self, image):
+        self._image = image
+    def toImage(self):
+        return self._image
 
 
 class MappedFrame:
@@ -254,6 +262,8 @@ class ColourProcessor:
         if (w, h) != (image.width(), image.height()):
             image = image.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
                                  Qt.TransformationMode.SmoothTransformation)
+        if not any(v for k,v in settings.items() if k!="blur"):
+            return blur_image(image, settings.get("blur",0))
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
         # Detach if conversion returned a shared image of the original frame.
         h, w = image.height(), image.width()
@@ -263,7 +273,7 @@ class ColourProcessor:
         data = np.frombuffer(bits, np.uint8, count=image.sizeInBytes())
         rgba = data.reshape(h, image.bytesPerLine())[:, :w*4].reshape(h,w,4)
         self.process(rgba, settings)
-        return image
+        return blur_image(image, settings.get("blur",0))
 
 
 class PreviewFilter(QObject):

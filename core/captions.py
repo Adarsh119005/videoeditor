@@ -88,7 +88,8 @@ def create_captions(
     words,
     maximum=3,
     template="Highlight",
-    source_id=None
+    source_id=None,
+    font=None
 ):
 
     groups = group_words(words, maximum)
@@ -115,7 +116,7 @@ def create_captions(
     style = DEFAULT_TEXT_STYLE.copy()
 
     style.update({
-        "font": "Arial",
+        "font": str(font or "Arial"),
         "size": 36,
         "bold": True,
         "scale": 100,

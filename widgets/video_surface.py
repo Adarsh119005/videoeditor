@@ -6,7 +6,7 @@ from PySide6.QtMultimedia import QVideoFrame
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QFrame, QGraphicsItem, QGraphicsPixmapItem
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
-from widgets.preview_filter import PreviewFilter, QUALITY, MappedFrame
+from widgets.preview_filter import PreviewFilter, QUALITY, MappedFrame, ImageFrame
 
 
 class FilteredFrame(QGraphicsItem):
@@ -63,6 +63,9 @@ class VideoSurface(QGraphicsView):
         self.still.setZValue(0)
         self.still.hide()
         self.static_mode=False
+        self._static_source=QPixmap()
+        self._static_image=None
+        self._static_request=None
         self.setBackgroundBrush(Qt.black)
         self.setCacheMode(QGraphicsView.CacheModeFlag.CacheNone)
         # Video invalidates nearly the entire frame; one bounding rect avoids
@@ -117,6 +120,9 @@ class VideoSurface(QGraphicsView):
                 max(1, int(viewport.height() * dpr * zoom + .999)))
 
     def _refresh_resolution(self):
+        if self.static_mode:
+            self._submit_still()
+            return
         if (self.preview_active and self._filter_enabled and
                 self._last_preview_request != self._preview_dimensions()):
             self._submit_current()
@@ -137,7 +143,10 @@ class VideoSurface(QGraphicsView):
         self.static_mode=True
         self.invalidate_frames()
         self.video.hide();self.filtered.hide()
-        self.still.setPixmap(QPixmap(path) if path else QPixmap())
+        self._static_source=QPixmap(path) if path else QPixmap()
+        self._static_image=None
+        self._static_request=None
+        self.still.setPixmap(self._static_source)
         self._position_still()
         self.still.setVisible(bool(path) and not self.still.pixmap().isNull())
 
@@ -145,6 +154,9 @@ class VideoSurface(QGraphicsView):
         self.static_mode=False
         self.still.hide()
         self.still.setPixmap(QPixmap())
+        self._static_source=QPixmap()
+        self._static_image=None
+        self._static_request=None
         self._show_native()
 
     def _transform(self):
@@ -161,6 +173,19 @@ class VideoSurface(QGraphicsView):
             self.settings = settings.copy()
             self._transform()
             self._position_still()
+        if self.static_mode:
+            if adjustments is not None:
+                previous=self._filter_enabled
+                self.adjustments=adjustments.copy()
+                self._filter_enabled=any(self.adjustments.values())
+                if previous!=self._filter_enabled:
+                    self.invalidate_frames()
+                    self._static_request=None
+                if not self._filter_enabled and not self._static_source.isNull() and self.still.pixmap().cacheKey()!=self._static_source.cacheKey():
+                    self.still.setPixmap(self._static_source)
+                    self._position_still()
+            self._submit_still()
+            return
         if adjustments is None or adjustments == self.adjustments:
             self._refresh_resolution()
             return
@@ -189,6 +214,7 @@ class VideoSurface(QGraphicsView):
         if expect_new:
             self._frame_size=(0,0)
         self._last_preview_request = None
+        self._static_request = None
         self._waiting_for_frame = expect_new
         self.worker.discard_pending()
         self._reported_error = False
@@ -241,8 +267,23 @@ class VideoSurface(QGraphicsView):
             else:
                 self._metric_rendered += 1
 
+    def _submit_still(self):
+        if not self.static_mode or not self._filter_enabled or not self.preview_active or self._static_source.isNull():
+            return
+        dims=self._preview_dimensions()
+        key=(dims,self.quality,tuple(sorted(self.adjustments.items())),self._static_source.cacheKey())
+        if key==self._static_request:
+            return
+        self._static_request=key
+        if self._static_image is None:
+            self._static_image=self._static_source.toImage()
+        self.worker.submit(ImageFrame(self._static_image),self.adjustments,self.quality,self.generation,dims)
+
     def _submit_current(self):
-        if self.static_mode or self._waiting_for_frame or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
+        if self.static_mode:
+            self._submit_still()
+            return
+        if self._waiting_for_frame or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
             return
         frame = self.video.videoSink().videoFrame()
         if frame.isValid():
@@ -279,7 +320,13 @@ class VideoSurface(QGraphicsView):
             self._filtered_ready(generation, image)
 
     def _filtered_ready(self, generation, image):
-        if self.static_mode or generation != self.generation or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
+        if generation != self.generation or not (self.preview_active or self.preroll_active) or not self._filter_enabled:
+            return
+        if self.static_mode:
+            if self.preview_active and not self._static_source.isNull():
+                self.still.setPixmap(QPixmap.fromImage(image))
+                self._position_still()
+                self.still.show()
             return
         if self.preview_active:
             self._metric_rendered += 1
@@ -289,6 +336,13 @@ class VideoSurface(QGraphicsView):
 
     def _filter_failed(self, generation, error):
         if generation != self.generation or not (self.preview_active or self.preroll_active):
+            return
+        if self.static_mode:
+            self.still.setPixmap(self._static_source)
+            self._position_still()
+            if not self._reported_error:
+                self._reported_error=True
+                self.filterError.emit("Still image filter unavailable: "+error)
             return
         if error.startswith("Frame read: ") and not self._map_on_gui:
             self._map_on_gui = True

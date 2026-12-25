@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
 )
 
 
+from widgets.font_picker import FontSelector
+
+
 class CaptionPanel(QWidget):
 
     generateRequested = Signal(object)
@@ -103,6 +106,12 @@ class CaptionPanel(QWidget):
         ])
 
         layout.addWidget(self.template)
+
+        # Choose the font before recognition, so every generated caption
+        # uses the selected family without a second multi-selection edit.
+        layout.addWidget(QLabel("Caption font"))
+        self.font = FontSelector()
+        layout.addWidget(self.font)
 
         # Generate button
 
@@ -232,7 +241,8 @@ class CaptionPanel(QWidget):
             "language": self.language.currentData(),
             "model": self.model.currentData(),
             "maximum": self.words.value(),
-            "template": self.template.currentText()
+            "template": self.template.currentText(),
+            "font": self.font.current_family()
         })
 
     def cancel(self):
@@ -255,6 +265,7 @@ class CaptionPanel(QWidget):
         self.model.setEnabled(not running)
         self.words.setEnabled(not running)
         self.template.setEnabled(not running)
+        self.font.setEnabled(not running)
 
     def set_progress(self, value):
 

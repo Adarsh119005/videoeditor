@@ -111,3 +111,20 @@ def keyframe_times(clip):
                 times.add(frame["time"])
 
     return sorted(times)
+
+def constant_group(clip, group):
+    """Return evaluated settings if the group never changes, else None.
+
+    A single key, or identical keys, is static even when the saved slider
+    value differs. Keep genuine animation and the original project intact.
+    """
+    settings = dict(clip.get(group, {}))
+    for key, frames in clip.get("keyframes", {}).get(group, {}).items():
+        if not frames:
+            settings.setdefault(key, 0)
+            continue
+        value = frames[0]["value"]
+        if any(frame["value"] != value for frame in frames[1:]):
+            return None
+        settings[key] = value
+    return settings

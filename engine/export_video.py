@@ -1,5 +1,6 @@
 """Timeline render commands. Times are milliseconds; all output options are real."""
 import json
+import sys
 import subprocess
 from pathlib import Path
 from fractions import Fraction
@@ -35,7 +36,9 @@ def normalized_options(options=None):
     if quality not in ('compact','recommended','high'): raise ValueError('Unsupported bitrate preset.')
     audio_bitrate=int(opts.get('audio_bitrate',192))
     if audio_bitrate not in (128,192,256,320): raise ValueError('Unsupported audio bitrate.')
-    return dict(resolution=res,fps=fps,codec=codec,format=fmt,bitrate=quality,
+    encoder=opts.get("encoder","auto")
+    if encoder not in ("auto","cpu"):raise ValueError("Unsupported encoder mode.")
+    return dict(resolution=res,fps=fps,codec=codec,format=fmt,bitrate=quality,encoder=encoder,
                 audio_format=afmt,audio_bitrate=audio_bitrate,hq_scale=bool(opts.get('hq_scale',False)))
 
 def output_size(project,options=None):
@@ -91,12 +94,12 @@ def motion_filter(optical):
 
 def needs_composite(project):
     from core.adjustments import DEFAULT_VIDEO
+    from core.keyframes import constant_group
     for c in project.get('clips',[]):
         if media_kind(c)=='image':return True
-        if any(c.get('adjustments',{}).values()):return True
-        if any(v!=DEFAULT_VIDEO.get(k) for k,v in c.get('video',{}).items()):return True
-        if any(frames for group,keys in c.get('keyframes',{}).items()
-               if group in ('video','adjustments') for frames in keys.values()):return True
+        grade=constant_group(c,"adjustments");transform=constant_group(c,"video")
+        if grade is None or any(grade.values()):return True
+        if transform is None or any(v!=DEFAULT_VIDEO.get(k) for k,v in transform.items()):return True
     return False
 
 def video_chain(video,w,h,fps,speed,optical,source_length,image=False,scaler='bicubic'):
@@ -114,16 +117,59 @@ def video_chain(video,w,h,fps,speed,optical,source_length,image=False,scaler='bi
             chain+=f',{work},tpad=stop_mode=clone:stop_duration=0.25,{motion_filter(optical)}'
     return chain+f',tpad=stop_mode=clone:stop_duration=0.1,fps={fps}'
 
+def native_pan_zoom(item):
+    """FFmpeg fast path for opaque, non-rotated pan/zoom only.
+
+    Evaluate the same piecewise linear keyframe clock as the Qt renderer.
+    Arbitrary rotation, opacity, nonfinite/out-of-range settings and more
+    complicated geometry remain on the original compositor.
+    """
+    from core.keyframes import get_keyframes
+    from core.adjustments import DEFAULT_VIDEO
+    import math
+    base=item.get("video",{})
+    keys=item.get("keyframes",{}).get("video",{})
+    if any(k not in DEFAULT_VIDEO for k in set(base)|set(keys)):return None
+    def values(key):
+        frames=get_keyframes(item,"video",key)
+        return [float(f["value"]) for f in frames] if frames else [float(base.get(key,DEFAULT_VIDEO[key]))]
+    if any(v!=0 for v in values("rotation")) or any(v!=100 for v in values("opacity")):return None
+    # Dynamic scale makes FFmpeg reconfigure its resampler every frame;
+    # benchmarks showed this can be slower than Qt's affine rasterizer.
+    # Keep smoothly animated zoom with the compositor, but native fixed
+    # zoom + animated pan avoids this reconfiguration.
+    zoom_values=values("scale")
+    if any(v!=zoom_values[0] for v in zoom_values[1:]):return None
+    if any(not math.isfinite(v) or not lo<=v<=hi for key,lo,hi in
+           (("scale",10,200),("x",-100,100),("y",-100,100)) for v in values(key)):return None
+    if any(len(keys.get(k,[]))>48 for k in ("scale","x","y")):return None
+    def expression(key):
+        frames=get_keyframes(item,"video",key)
+        vals=values(key)
+        if not frames or all(v==vals[0] for v in vals):return f"{vals[0]:.12g}"
+        times=[float(f["time"])/1000 for f in frames]
+        if not all(math.isfinite(t) for t in times) or any(b<=a for a,b in zip(times,times[1:])):raise ValueError("Invalid keyframe times")
+        expr=f"{vals[-1]:.12g}"
+        for i in range(len(times)-2,-1,-1):
+            t0,t1=times[i:i+2];v0,v1=vals[i:i+2]
+            segment=f"({v0:.12g}+({v1-v0:.12g})*(t-({t0:.12g}))/({t1-t0:.12g}))"
+            expr=f"if(lt(t,{t1:.12g}),{segment},{expr})"
+        return f"if(lte(t,{times[0]:.12g}),{vals[0]:.12g},{expr})"
+    try:return tuple(expression(k) for k in ("scale","x","y"))
+    except (ValueError,TypeError,OverflowError):return None
+
+
 class Graph:
     def __init__(self,ffmpeg,ffprobe,fps,total):
-        self.args=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y','-filter_complex_threads','2']
+        from engine.export_encoder import cpu_threads
+        self.args=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y','-filter_complex_threads',str(cpu_threads())]
         self.ffprobe=ffprobe;self.fps=fps;self.total=total;self.n=0;self.filters=[];self.cache={};self.mix=[]
     def streams(self,path):
         if path not in self.cache:self.cache[path]=probe(path,self.ffprobe)
         return self.cache[path]
     def input(self,path,start,length,image=False):
         i=self.n;self.n+=1
-        self.args+=['-threads','2']+(['-loop','1','-framerate',str(self.fps)] if image else ['-ss',str(start)])+['-t',str(length),'-i',str(path)]
+        self.args+=['-threads','2']+(['-loop','1','-framerate',str(self.fps)] if image else ['-ss',str(start)])+['-t',str(length),'-i',str(Path(path).resolve())]
         return i
     def audio(self,path,start,length,offset,item,idx=None,required=False,speed=1.0,source_length=None):
         streams=[s for s in self.streams(path) if s['codec_type']=='audio']
@@ -190,7 +236,8 @@ def build_audio_command(project,output,ffmpeg,ffprobe,options=None):
          'flac':['-c:a','flac']}[fmt]
     return g.end()+['-map','[a]','-vn','-t',str(total),'-ar','48000','-ac','2']+enc+['-progress','pipe:1','-nostats',str(output)]
 
-def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,composite=False):
+def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,composite=False,
+                  encoder=None,native_grades=None,native_transforms=None):
     validate(project,video=True)
     o=normalized_options(options);w,h=output_size(project,o);fps=o['fps'];total=duration_ms(project)/1000
     g=Graph(ffmpeg,ffprobe,fps,total);vlabels=[];start=0
@@ -200,9 +247,10 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
         # The separate worker supplies the already-composited timeline.
         rw,rh=graphics_size(project,o)
         idx=g.n;g.n+=1
-        g.args+=['-f','rawvideo','-pixel_format','rgba','-video_size',f'{rw}x{rh}',
+        g.args+=['-f','rawvideo','-pixel_format',('bgra' if sys.byteorder=='little' else 'argb'),'-video_size',f'{rw}x{rh}',
                  '-framerate',str(fps),'-i','pipe:0']
-        g.filters.append(f'[{idx}:v]scale={w}:{h}:flags={scaler},setsar=1,format=yuv420p[v]')
+        output_format='nv12' if encoder and encoder.endswith('_qsv') else 'yuv420p'
+        g.filters.append(f'[{idx}:v]scale={w}:{h}:flags={scaler},setsar=1,format={output_format}[v]')
         v='v'
         for c in project.get('clips',[]):
             length=clip_duration(c)/1000
@@ -211,7 +259,7 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
                         source_length=(c['out']-c['in'])/1000)
             start+=length
     else:
-        if needs_composite(project):
+        if needs_composite(project) and native_grades is None:
             raise ValueError('Use the frame compositor for clips with visual effects.')
         for j,c in enumerate(project.get('clips',[])):
             path,mi,mo=resolved_clip(c,strict=True)
@@ -221,11 +269,45 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
             video=next((s for s in st if s['codec_type']=='video' and not s.get('disposition',{}).get('attached_pic')),None)
             if not video:raise ValueError('No video stream: '+path)
             idx=g.input(path,mi/1000,source_length,image)
-            chain=video_chain(video,w,h,fps,speed,optical,source_length,image,scaler)
+            if native_grades is not None:
+                rw,rh=graphics_size(project,o)
+                vw,vh=int(video["width"]),int(video["height"])
+                factor=min(1,rw/vw,rh/vh)
+                dw,dh=max(2,round(vw*factor/2)*2),max(2,round(vh*factor/2)*2)
+                chain=video_chain(video,dw,dh,fps,speed,optical,source_length,image,scaler)
+                scale=f'scale={dw}:{dh}:flags={scaler},setsar=1'
+                grade=native_grades[j]
+                if not optical and chain.endswith(f",fps={fps}"):
+                    chain=chain.rsplit(",",1)[0]+","+scale+(","+grade if grade else "")+f",fps={fps}"
+                else:
+                    chain+=","+scale+(","+grade if grade else "")
+                # Native pan/zoom uses a black canvas, so a move/zoom-out
+                # never smears pixels at the edges. Retain RGB until scaling.
+                zoom,x,y=native_transforms[j] if native_transforms else ("100","0","0")
+                if (zoom,x,y)!=("100","0","0") or (dw,dh)!=(rw,rh):
+                    fit_factor=min(rw/dw,rh/dh)
+                    fw,fh=dw*fit_factor,dh*fit_factor
+                    # FFmpeg renders each frame from the same CFR timeline.
+                    # Bicubic resampling and integer-pixel geometry can
+                    # differ slightly from the Qt subpixel rasterizer.
+                    chain+=f",format=rgba,scale=w='max(2,round({fw:.12g}*({zoom})/100))':h='max(2,round({fh:.12g}*({zoom})/100))':eval=init:flags={scaler},setsar=1"
+                    g.filters.append(f'[{idx}:{video["index"]}]{chain}[scaled{j}]')
+                    g.filters.append(f'color=c=black:s={rw}x{rh}:r={fps}:d={length+.3},format=rgba[canvas{j}]')
+                    g.filters.append(f"[canvas{j}][scaled{j}]overlay=x='(W-w)/2+W*({x})/100':y='(H-h)/2+H*({y})/100':format=rgb:shortest=1[transformed{j}]")
+                    source_label=f'[transformed{j}]'
+                    chain='format=rgba'
+                else:source_label=f'[{idx}:{video["index"]}]'
+                chain+=',format=rgba,tpad=stop_mode=clone:stop_duration=0.2'
+                segment_fit='setsar=1'
+            else:
+                chain=video_chain(video,w,h,fps,speed,optical,source_length,image,scaler)
+                segment_fit=fit
+                source_label=f'[{idx}:{video["index"]}]'
             label=f'v{j}'
             # Each segment gets exactly its allotted CFR interval. Extend a short
             # decoder tail rather than create black flashes at transitions.
-            g.filters.append(f'[{idx}:{video["index"]}]{chain},{fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format=yuv420p[{label}]')
+            segment_format='rgba' if native_grades is not None else 'yuv420p'
+            g.filters.append(f'{source_label}{chain},{segment_fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format={segment_format}[{label}]')
             vlabels.append(f'[{label}]')
             if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 same=path==c['path'] and mi==c['in']
@@ -234,21 +316,31 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
             start+=length
         if total-start>0.000001 or not vlabels:
             j=len(vlabels);length=max(1/fps,total-start)
-            g.filters.append(f'color=c=black:s={w}x{h}:r={fps}:d={length},setsar=1,format=yuv420p[v{j}]');vlabels.append(f'[v{j}]')
+            bw,bh=graphics_size(project,o) if native_grades is not None else (w,h)
+            bf='rgba' if native_grades is not None else 'yuv420p'
+            g.filters.append(f'color=c=black:s={bw}x{bh}:r={fps}:d={length},setsar=1,format={bf}[v{j}]');vlabels.append(f'[v{j}]')
         g.filters.append(''.join(vlabels)+f'concat=n={len(vlabels)}:v=1:a=0[base]')
         v='base'
         if any(k in ('text','overlay') for k,i in layers(project)):
             rw,rh=graphics_size(project,o);idx=g.n;g.n+=1
             g.args+=['-f','rawvideo','-pixel_format','rgba','-video_size',f'{rw}x{rh}','-framerate',str(fps),'-i','pipe:0']
-            g.filters.append(f'[{idx}:v]scale={w}:{h}:flags=bicubic,format=rgba[graphics]')
-            g.filters.append('[base][graphics]overlay=shortest=0:eof_action=pass:format=auto,format=yuv420p[v]');v='v'
+            if native_grades is not None:
+                # Blend graphics at the same internal canvas size as the
+                # original compositor, then upscale the finished frame.
+                g.filters.append(f'[base][{idx}:v]overlay=shortest=0:eof_action=pass:format=rgb[combined]')
+                v='combined'
+            else:
+                g.filters.append(f'[{idx}:v]scale={w}:{h}:flags=bicubic,format=rgba[graphics]')
+                g.filters.append('[base][graphics]overlay=shortest=0:eof_action=pass:format=auto,format=yuv420p[v]');v='v'
+        if native_grades is not None:
+            g.filters.append(f'[{v}]scale={w}:{h}:flags={scaler},setsar=1,format=yuv420p[final]')
+            v='final'
     g.layered_audio(project);g.finish_audio()
     rate=video_bitrate(project,o)
-    enc=['-c:v',CODECS[o['codec']],'-preset','ultrafast','-threads','2','-b:v',f'{rate}k','-maxrate',f'{round(rate*1.4)}k','-bufsize',f'{rate*2}k',
-         '-pix_fmt','yuv420p','-r',str(fps),'-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709',
+    from engine.export_encoder import encoder_args
+    enc=encoder_args(o,rate,encoder)+['-r',str(fps),'-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709',
          '-c:a','aac','-b:a',str(o['audio_bitrate'])+'k']
     if o['codec']=='h265':
-        enc+=['-x265-params','pools=2:frame-threads=2']
         if o['format'] in ('mp4','mov'):enc+=['-tag:v','hvc1']
     if o['format'] in ('mp4','mov'):enc+=['-movflags','+faststart']
     return g.end()+['-map',f'[{v}]','-map','[a]','-t',str(total)]+enc+['-progress','pipe:1','-nostats',str(output)]

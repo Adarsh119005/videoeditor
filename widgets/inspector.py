@@ -203,6 +203,8 @@ class Inspector(QWidget):
             "Opacity", 0, 100, 100
         )
 
+        self.add_slider(layout, "adjustments", "blur", "Blur", 0, 100)
+        self.rows[("adjustments","blur")].setToolTip("Soft blur on this video or still image (0 = off).")
         if self.bg_controller is not None:
             from widgets.background_remover import BackgroundPanel
             self.bg_panel = BackgroundPanel(self.bg_controller)

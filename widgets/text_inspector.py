@@ -3,12 +3,13 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QTextEdit, QPushButton,
-    QFontComboBox, QSpinBox, QSlider,
+    QSpinBox, QSlider,
     QColorDialog, QCheckBox, QTabWidget,
     QScrollArea, QComboBox
 )
 
 
+from widgets.font_picker import FontSelector
 from widgets.batch_controls import (MixedNumber, selection_targets, before_edit, mixed,
                                    blocked, load_check, check_value, load_combo)
 
@@ -72,17 +73,11 @@ class TextInspector(QWidget):
         self.basic_layout.addWidget(self.caption_animation)
 
         self.basic_layout.addWidget(
-            QLabel("Font")
+            QLabel("Font style")
         )
 
-        self.font = QFontComboBox()
-
-        self.font.currentFontChanged.connect(
-            lambda font:
-            self.set_style("font", font.family())
-        )
-
-        self.font.activated.connect(lambda _i: self.set_style("font",self.font.currentFont().family()))
+        self.font = FontSelector()
+        self.font.familySelected.connect(lambda family: self.set_style("font", family))
         self.basic_layout.addWidget(self.font)
 
         # Formatting
@@ -248,7 +243,6 @@ class TextInspector(QWidget):
         return item.get("style",{}).get(key,default)
 
     def select_text(self, item, items=None):
-        from PySide6.QtGui import QFont
         self.loading = True
         self.item = item
         self.items = selection_targets(item,items or [item])
@@ -257,9 +251,9 @@ class TextInspector(QWidget):
         self.content.setReadOnly(len(self.items)>1)
         self.content.setToolTip("Text content stays independent in a multi-selection." if len(self.items)>1 else "")
         self.content.setPlainText(item.get("text", "Default Text"))
-        self.font.setCurrentFont(QFont(self.style_value(item,"font","Arial")))
         fonts=[self.style_value(i,"font","Arial") for i in self.items]
-        self.font.setToolTip("Mixed fonts — select a font to apply it to all selected text." if mixed(fonts) else "")
+        self.font.set_family(self.style_value(item,"font","Arial"), mixed=mixed(fonts))
+        self.font.setToolTip("Mixed fonts — select a font to apply it to all selected text." if mixed(fonts) else "Click to search and choose a font")
         for key, check in self.checks.items():
             load_check(check,[self.style_value(i,key,False) for i in self.items])
         for key, (_,_,default) in self.rows.items():
@@ -312,7 +306,7 @@ class TextInspector(QWidget):
         if key in ("color","stroke_color","active_color"):
             self.update_colors()
         if key=="font":
-            self.font.setToolTip("")
+            self.font.setToolTip("Click to search and choose a font")
         self.changed.emit()
 
     def pick_color(self, key):

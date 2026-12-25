@@ -11,6 +11,7 @@ DEFAULT_ADJUSTMENTS = {
     "clarity": 0,
     "particles": 0,
     "fade": 0,
+    "blur": 0,
     "vignette": 0
 }
 

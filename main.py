@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QObject
 
 from core.project_manager import ProjectManager
+from core.text_styles import load_saved_fonts
 
 from ui.home_window import HomeWindow
 
@@ -76,6 +77,8 @@ if __name__ == "__main__":
     app.setApplicationName(
         "Video Editor"
     )
+
+    load_saved_fonts()
 
     app.setStyle("Fusion")
 

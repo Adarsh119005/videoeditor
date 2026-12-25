@@ -2,17 +2,20 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QGraphicsPixmapItem
 
-from core.overlays import active_overlays
+from core.overlays import active_overlays, overlay_style
+from widgets.media_blur import blur_image, strength
 from core.background import resolved_overlay
 from core.tracks import ensure_tracks
 
 
 class ImageOverlay:
 
-    def __init__(self, surface, video_provider=None):
+    def __init__(self, surface, video_provider=None, render_size=None):
 
         self.surface = surface
         self.video_provider=video_provider
+        self.render_size=render_size
+        self.blurred={}
         self.scene = surface.scene_obj
 
         self.items = {}
@@ -39,6 +42,7 @@ class ImageOverlay:
                     self.items.pop(item_id)
                 )
                 self.visual.pop(item_id, None)
+                self.blurred.pop(item_id,None)
 
         width = self.surface.viewport().width()
         height = self.surface.viewport().height()
@@ -51,7 +55,7 @@ class ImageOverlay:
 
             item_id = item["id"]
             path = resolved_overlay(item)
-            style = item.get("style", {})
+            style = overlay_style(item,time)
 
             if item.get("media_type")=="video":
                 pixmap=self.video_provider(item,time)
@@ -68,6 +72,26 @@ class ImageOverlay:
                             if len(self.cache)<=16:break
                             if old not in active_paths:self.cache.pop(old,None)
                 pixmap=self.cache[path]
+
+            amount=strength(style.get("blur",0))
+            if amount:
+                # Preview-sized work stays small; export uses the actual
+                # output canvas (not the preview's logical coordinates).
+                rw,rh=self.render_size or (width,height)
+                zoom=max(.01,float(style.get("scale",50))/100)
+                target=(max(1,round(rw*zoom)),max(1,round(rh*zoom)))
+                # Keep blur footprint proportional to displayed source.
+                key=(path,pixmap.cacheKey(),amount,target)
+                cached=self.blurred.get(item_id)
+                if cached is None or cached[0]!=key:
+                    im=pixmap.toImage()
+                    if im.width()>target[0] or im.height()>target[1]:
+                        im=im.scaled(*target,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
+                    processed=QPixmap.fromImage(blur_image(im,amount))
+                    self.blurred[item_id]=(key,processed)
+                pixmap=self.blurred[item_id][1]
+            else:
+                self.blurred.pop(item_id,None)
 
             if item_id not in self.items:
 

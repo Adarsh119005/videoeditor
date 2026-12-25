@@ -435,7 +435,9 @@ class Playback(QObject):
         self.active.clear();self.standby.clear()
         self.active.widget.set_static(path)
         if clip:
-            self.active.widget.apply_settings(evaluate_group(clip,"video",max(0,self.t-self.clip_start(self.index))),{})
+            local=max(0,self.t-self.clip_start(self.index))
+            self.active.widget.apply_settings(evaluate_group(clip,"video",local),
+                                              evaluate_group(clip,"adjustments",local))
         else:
             self.active.widget.apply_settings({}, {})
         self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState if self.want_play else QMediaPlayer.PlaybackState.PausedState)

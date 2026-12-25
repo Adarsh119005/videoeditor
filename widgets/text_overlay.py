@@ -3,10 +3,12 @@ from PySide6.QtGui import (
     QFont, QColor, QPen, QPainterPath
 )
 
-from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem
+from PySide6.QtWidgets import QGraphicsItem
 
 from core.text import active_texts
 from core.tracks import ensure_tracks
+from widgets.outlined_item import OutlinedPathItem
+from core.text_styles import font_revision
 
 
 class TextOverlay:
@@ -58,7 +60,7 @@ class TextOverlay:
 
             if item_id not in self.items:
 
-                graphics = QGraphicsPathItem()
+                graphics = OutlinedPathItem()
 
                 self.scene.addItem(graphics)
 
@@ -67,6 +69,7 @@ class TextOverlay:
             graphics = self.items[item_id]
 
             signature = (
+                font_revision(),
                 text.get("text", ""),
                 style.get("font", "Arial"),
                 style.get("size", 48),
@@ -119,6 +122,7 @@ class TextOverlay:
                         line
                     )
 
+                path.setFillRule(Qt.FillRule.WindingFill)
                 graphics.setPath(path)
 
                 graphics.setBrush(

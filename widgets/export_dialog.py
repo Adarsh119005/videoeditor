@@ -91,6 +91,9 @@ class ExportDialog(QDialog):
         self.resolution=self.combo([(str(x)+"p",x) for x in RESOLUTIONS],self.cache_profile["resolution"]);vf.addRow("Resolution",self.resolution)
         self.bitrate=self.combo([("Smaller file","compact"),("Recommended","recommended"),("Higher quality","high")],"recommended");vf.addRow("Bit rate",self.bitrate)
         self.codec=self.combo([("H.264 (AVC)","h264"),("H.265 (HEVC)","h265")],"h264");vf.addRow("Codec",self.codec)
+        self.encoder=self.combo([("Auto (hardware if available)","auto"),("CPU only","cpu")],"auto")
+        self.encoder.setToolTip("Test the GPU video encoder at the selected resolution and FPS. If unavailable or it fails, use CPU. Hardware changes encoding/compression, not timeline effects.")
+        vf.addRow("Encoder",self.encoder)
         self.format=self.combo([("MP4","mp4"),("MOV","mov"),("MKV","mkv")],"mp4");vf.addRow("Container",self.format)
         self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],self.cache_profile["fps"]);vf.addRow("Frame rate",self.fps)
         self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");self.hq_scale.setChecked(self.cache_profile["hq_scale"]);vf.addRow(self.hq_scale)
@@ -99,7 +102,7 @@ class ExportDialog(QDialog):
         vf.addRow("Motion quality",self.flow_quality)
         color=QLabel("Rec. 709 SDR");color.setStyleSheet("color:#9ea7a5;");vf.addRow("Color space",color)
         self.use_cache=QCheckBox("Use ready adjustment cache");self.use_cache.setChecked(True)
-        self.use_cache.setToolTip("Reuse lossless adjusted frames when resolution, FPS, scaling and motion settings match. Missing clips render normally.")
+        self.use_cache.setToolTip("Reuse lossless adjusted frames when internal render size, FPS, scaling and motion settings match. Missing clips render normally.")
         vf.addRow(self.use_cache)
         self.cache_hint=QLabel("");self.cache_hint.setWordWrap(True)
         self.cache_hint.setStyleSheet("color:#a5aeac;font-size:11px;")
@@ -127,13 +130,13 @@ class ExportDialog(QDialog):
         self.go=QPushButton("Export");self.go.setObjectName("exportPrimary");self.go.clicked.connect(self.start_or_open);footer.addWidget(self.go);root.addLayout(footer)
         self.controls=(self.name,self.folder,self.browse_button,self.video,self.audio,self.video_options,self.audio_options)
         for widget in (self.video,self.audio,self.optical,self.hq_scale,self.use_cache):widget.toggled.connect(self.update_options)
-        for widget in (self.resolution,self.bitrate,self.codec,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality):
+        for widget in (self.resolution,self.bitrate,self.codec,self.encoder,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality):
             widget.currentIndexChanged.connect(self.update_options)
         self.name.textChanged.connect(self.update_options)
         self.folder.textChanged.connect(self.update_options)
         self.proc=QProcess(self);self.proc.readyReadStandardOutput.connect(self.read);self.proc.readyReadStandardError.connect(self.errors)
         self.proc.finished.connect(self.export_finished);self.proc.errorOccurred.connect(self.error)
-        self.err=self.buffer='';self.total=max(1,duration_ms(self.project)*1000)
+        self.encoder_label="";self.cache_label="";self.err=self.buffer='';self.total=max(1,duration_ms(self.project)*1000)
         self.update_options()
     @staticmethod
     def combo(values,default):
@@ -142,7 +145,7 @@ class ExportDialog(QDialog):
         box.setCurrentIndex(max(0,box.findData(default)));return box
     def options(self):
         return normalized_options(dict(resolution=self.resolution.currentData(),fps=self.fps.currentData(),
-            codec=self.codec.currentData(),format=self.format.currentData(),bitrate=self.bitrate.currentData(),
+            codec=self.codec.currentData(),format=self.format.currentData(),bitrate=self.bitrate.currentData(),encoder=self.encoder.currentData(),
             audio_format=self.audio_format.currentData(),audio_bitrate=self.audio_bitrate.currentData(),
             hq_scale=self.hq_scale.isChecked()))
     def selected_cache_profile(self):
@@ -238,7 +241,7 @@ class ExportDialog(QDialog):
                 use_render_cache=self.use_cache.isChecked(),render_cache_dir=str(self.cache_directory)),ensure_ascii=False),encoding='utf-8')
         except Exception as error:
             self.cleanup();QMessageBox.warning(self,"Export",str(error));return
-        self.cancelled=False;self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
+        self.cancelled=False;self.encoder_label="";self.cache_label="";self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
         self.progress.setValue(0);self.set_phase('rendering');self.status.setText("Preparing export…")
         worker=Path(__file__).resolve().parents[1]/'engine'/'export_worker.py'
         self.proc.start(sys.executable,[str(worker),str(self.job)])
@@ -251,10 +254,19 @@ class ExportDialog(QDialog):
                     ratio,mode=line.split('=',1)[1].split(':',1);self.stage,self.stage_count=map(int,ratio.split('/'))
                     self.status.setText(f"Exporting {mode} ({self.stage}/{self.stage_count})…")
                 except ValueError:pass
+            elif line.startswith("EXPORT_ENCODER="):
+                self.encoder_label=line.split("=",1)[1]
+                self.cache_label=""
+                self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | {self.encoder_label}")
+            elif line.startswith("EXPORT_RETRY="):
+                self.progress.setValue(int(100*(self.stage-1)/self.stage_count))
+                self.status.setText(line.split("=",1)[1])
             elif line.startswith("EXPORT_CACHE="):
                 try:
                     n,total=map(int,line.split("=",1)[1].split("/"))
-                    if total:self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | Reused cache: {n}/{total}")
+                    if total:
+                        self.cache_label=f"Reused cache: {n}/{total}"
+                        self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | {self.encoder_label} | {self.cache_label}")
                 except ValueError:pass
             elif line.startswith('out_time_us='):
                 try:

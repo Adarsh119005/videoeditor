@@ -1,9 +1,14 @@
 """Native Qt video overlays, synchronized to the project's preview clock."""
 from time import monotonic
 from PySide6.QtCore import QObject, QUrl, QSizeF, Qt
-from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame
+from PySide6.QtGui import QImage
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from core.editing import clip_speed
+from core.overlays import overlay_style
+from widgets.media_blur import strength
+from widgets.preview_filter import PreviewFilter, MappedFrame
+from widgets.video_surface import FilteredFrame
 
 READY=(QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,QMediaPlayer.MediaStatus.BufferingMedia)
 PLAYING=QMediaPlayer.PlaybackState.PlayingState
@@ -15,6 +20,17 @@ class OverlaySlot:
         self.graphics=QGraphicsVideoItem()
         self.graphics.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
         self.scene.addItem(self.graphics)
+        self.filtered=FilteredFrame()
+        self.filtered.hide()
+        self.scene.addItem(self.filtered)
+        self.blur_worker=None
+        self.blur_amount=0.
+        self.blur_generation=0
+        self.blur_dims=None
+        self.blur_quality=None
+        self._map_on_gui=False
+        self._closed=False
+        self.graphics.videoSink().videoFrameChanged.connect(self._blur_frame)
         self.player=QMediaPlayer(owner)
         self.player.setVideoOutput(self.graphics) # no audio output; LayerAudio handles it separately
         self.ready=False;self.target=max(0,int(self.media_in+(t-item["start"])*clip_speed(item)));self.running=running;self.serial=None
@@ -22,6 +38,57 @@ class OverlaySlot:
         self.player.mediaStatusChanged.connect(self.status)
         self.player.errorOccurred.connect(self.error)
         self.player.setSource(QUrl.fromLocalFile(self.path))
+    def _reset_blur(self):
+        self.blur_generation+=1
+        if self.blur_worker is not None:
+            self.blur_worker.discard_pending()
+        self.filtered.hide()
+        self.filtered.set_image(QImage())
+        self.graphics.show()
+
+    def _blur_frame(self,frame):
+        if self._closed or not self.blur_amount or self.blur_worker is None or not frame.isValid() or not self.blur_dims:
+            return
+        try:
+            source=MappedFrame(frame) if self._map_on_gui else QVideoFrame(frame)
+        except Exception:
+            return
+        self.blur_worker.submit(source,{"blur":self.blur_amount},self.blur_quality,
+                                self.blur_generation,self.blur_dims)
+
+    def _blur_result(self):
+        result=self.blur_worker.take_result()
+        if result is None or self._closed:return
+        generation,image,error=result
+        if generation!=self.blur_generation or not self.blur_amount:return
+        if error:
+            self._reset_blur()
+            if error.startswith("Frame read: ") and not self._map_on_gui:
+                self._map_on_gui=True
+                self._blur_frame(self.graphics.videoSink().videoFrame())
+            else:
+                self.owner.engine.error.emit("Overlay blur: "+error)
+            return
+        self.filtered.set_image(image)
+        self.graphics.hide()
+        self.filtered.show()
+
+    def _set_blur(self,amount,dims,quality,seek_changed):
+        changed=(amount,dims,quality)!=(self.blur_amount,self.blur_dims,self.blur_quality)
+        if not amount:
+            if self.blur_amount:
+                self.blur_amount=0.
+                self._reset_blur()
+            return
+        if self.blur_worker is None:
+            self.blur_worker=PreviewFilter(self.owner)
+            self.blur_worker.available.connect(self._blur_result,Qt.ConnectionType.QueuedConnection)
+        if not self.blur_amount or seek_changed or quality!=self.blur_quality:
+            self._reset_blur()
+        self.blur_amount,self.blur_dims,self.blur_quality=amount,dims,quality
+        if changed or seek_changed:
+            self._blur_frame(self.graphics.videoSink().videoFrame())
+
     def error(self,code,message):
         if self.media_key and self.is_proxy:
             self.owner.engine.proxies.reject(self.media_key)
@@ -35,21 +102,27 @@ class OverlaySlot:
         else:self.player.pause()
     def update(self,item,surface,t,running,serial,z):
         if self.scene is not surface.scene_obj:
-            self.scene.removeItem(self.graphics)
-            self.scene=surface.scene_obj;self.scene.addItem(self.graphics)
+            self.scene.removeItem(self.graphics);self.scene.removeItem(self.filtered)
+            self.scene=surface.scene_obj;self.scene.addItem(self.graphics);self.scene.addItem(self.filtered)
             self.geometry=None
         w,h=surface.viewport().width(),surface.viewport().height()
-        style=item.get("style",{})
+        style=overlay_style(item,t)
         geometry=(w,h,tuple(sorted(style.items())),z)
         if self.geometry!=geometry:
             self.geometry=geometry
             self.graphics.setSize(QSizeF(w,h))
-            self.graphics.setTransformOriginPoint(w/2,h/2)
-            self.graphics.setScale(float(style.get("scale",50))/100)
-            self.graphics.setRotation(float(style.get("rotation",0)))
-            self.graphics.setOpacity(float(style.get("opacity",100))/100)
-            self.graphics.setPos(float(style.get("x",0))*w/200,float(style.get("y",0))*h/200)
-            self.graphics.setZValue(100+z)
+            self.filtered.set_size(w,h)
+            for graphics in (self.graphics,self.filtered):
+                graphics.setTransformOriginPoint(w/2,h/2)
+                graphics.setScale(float(style.get("scale",50))/100)
+                graphics.setRotation(float(style.get("rotation",0)))
+                graphics.setOpacity(float(style.get("opacity",100))/100)
+                graphics.setPos(float(style.get("x",0))*w/200,float(style.get("y",0))*h/200)
+                graphics.setZValue(100+z)
+        zoom=max(.01,float(style.get("scale",50))/100)
+        dpr=surface.viewport().devicePixelRatioF()
+        dims=(max(1,round(w*zoom*dpr)),max(1,round(h*zoom*dpr)))
+        self._set_blur(strength(style.get("blur",0)),dims,self.owner.engine.preview_quality,serial!=self.serial)
         speed=clip_speed(item)
         if abs(self.player.playbackRate()-speed)>1e-6:
             self.player.setPlaybackRate(speed)
@@ -72,6 +145,11 @@ class OverlaySlot:
                     self.player.setPosition(target);self.drift=None;self.next_sync=now+2
             else:self.drift=None
     def dispose(self):
+        self._closed=True
+        if self.blur_worker is not None:
+            self.blur_worker.close()
+            self.blur_worker.deleteLater()
+        self.scene.removeItem(self.filtered)
         self.player.stop();self.player.setVideoOutput(None)
         self.player.setSource(QUrl())
         self.scene.removeItem(self.graphics)

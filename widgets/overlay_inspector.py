@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
 )
 
 
+from core.overlays import overlay_style
+from core.keyframes import get_keyframes, add_keyframe
 from widgets.batch_controls import (MixedNumber, selection_targets, before_edit,
                                    load_check, check_value)
 
@@ -26,6 +28,7 @@ class OverlayInspector(QWidget):
         self.items = []
         self.target_provider = None
         self.before_change = None
+        self.time_provider = None
         self.loading = False
         self.rows = {}
         self.bindings = {}
@@ -46,6 +49,7 @@ class OverlayInspector(QWidget):
         self.add_slider("Position Y", "y", -100, 100, 0)
         self.add_slider("Rotation", "rotation", -180, 180, 0)
         self.add_slider("Opacity", "opacity", 0, 100, 100)
+        self.add_slider("Blur", "blur", 0, 100, 0)
 
         reset = QPushButton("Reset Transform")
 
@@ -111,16 +115,39 @@ class OverlayInspector(QWidget):
             self.bg_panel.select(item if count==1 else None,overlay=True)
         self.name.setText(f"{count} overlays selected" if count>1 else item.get("name","Overlay"))
         for key,(_,_,default) in self.rows.items():
-            self.bindings[key].load([int(i.get("style",{}).get(key,default)) for i in self.items])
+            values=[round(overlay_style(i,self.time_provider() if self.time_provider else i["start"]).get(key,default))
+                    if count==1 else int(i.get("style",{}).get(key,default)) for i in self.items]
+            self.bindings[key].load(values)
         self.loading=False
+
+    def refresh_animated_values(self, time):
+        targets=self.targets()
+        if self.loading or len(targets)!=1:
+            return
+        item=targets[0]
+        style=overlay_style(item,time)
+        for key,(_,_,default) in self.rows.items():
+            if get_keyframes(item,"style",key):
+                self.bindings[key].load([round(style.get(key,default))])
 
     def set_value(self,key,value):
         targets=self.targets()
-        if self.loading or not targets or all(i.get("style",{}).get(key)==value for i in targets):
+        if self.loading or not targets:
+            return
+        if all(i.get("style",{}).get(key)==value and not get_keyframes(i,"style",key) for i in targets):
             return
         before_edit(self,key,targets)
         for item in targets:
+            frames=get_keyframes(item,"style",key)
             item.setdefault("style",{})[key]=value
+            if frames:
+                if len(targets)>1:
+                    for frame in frames:
+                        frame["value"]=value
+                else:
+                    now=self.time_provider() if self.time_provider else item["start"]
+                    local=max(0,min(item["duration"]-1,now-item["start"]))
+                    add_keyframe(item,"style",key,local,value)
         self.changed.emit()
 
     def toggle_audio(self,state):
@@ -141,6 +168,8 @@ class OverlayInspector(QWidget):
         before_edit(self,"reset.transform",targets)
         # Write every default directly, including rows where the primary was
         # already at its default and no valueChanged signal would be emitted.
+        for item in targets:
+            item.get("keyframes",{}).pop("style",None)
         for key,(_,_,default) in self.rows.items():
             for item in targets:
                 item.setdefault("style",{})[key]=default

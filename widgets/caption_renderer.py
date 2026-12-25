@@ -9,9 +9,11 @@ from PySide6.QtGui import (
     QPen
 )
 
-from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem
+from PySide6.QtWidgets import QGraphicsItem
 
 from core.tracks import active_items
+from widgets.outlined_item import OutlinedPathItem
+from core.text_styles import font_revision
 
 
 class CaptionRenderer:
@@ -77,6 +79,7 @@ class CaptionRenderer:
         height = self.surface.viewport().height()
 
         signature = (
+            font_revision(),
             style.get("font", "Arial"),
             style.get("size", 36),
             style.get("bold", True),
@@ -112,7 +115,10 @@ class CaptionRenderer:
                     word["text"]
                 )
 
-                graphics = QGraphicsPathItem(path)
+                # Hindi and some decorative faces contain overlapping glyph
+                # contours. Odd-even fill punches holes in joined letters.
+                path.setFillRule(Qt.FillRule.WindingFill)
+                graphics = OutlinedPathItem(path)
 
                 stroke = float(style.get("stroke_width",3))
                 if stroke <= 0:

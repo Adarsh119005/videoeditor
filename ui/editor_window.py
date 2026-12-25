@@ -34,7 +34,7 @@ from core.keyframes import (
 )
 from core.adjustments import ensure_settings
 from core.text import add_text
-from core.overlays import add_overlay
+from core.overlays import add_overlay, overlay_style, trim_overlay_keyframes, DEFAULT_OVERLAY_STYLE
 
 from core.tracks import (
     get_item,
@@ -298,6 +298,7 @@ class EditorWindow(QMainWindow):
             self.text_inspector
         )
         self.overlay_inspector = OverlayInspector(bg_controller=self.bg_controller)
+        self.overlay_inspector.time_provider=lambda:self.engine.t
 
         self.overlay_inspector_scroll = QScrollArea()
         self.overlay_inspector_scroll.setWidgetResizable(True)
@@ -514,121 +515,80 @@ class EditorWindow(QMainWindow):
         return None
 
 
+    def selected_keyframe_target(self):
+        selected=self.timeline.canvas.selection
+        item=next((i for tr in self.project.get("tracks",[]) if tr.get("type")=="overlay"
+                   for i in tr.get("items",[]) if i.get("id")==selected),None) if selected else None
+        if item is not None:
+            start,length=item["start"],item["duration"]
+            return item,start,length,max(0,min(length-1,self.engine.t-start)),("style",)
+        hit=self.selected_keyframe_clip()
+        if hit:
+            index,clip,local=hit
+            return clip,self.engine.clip_start(index),clip_duration(clip),local,("video","adjustments")
+        return None
+
+    def refresh_keyframe_controls(self, time=None):
+        t=self.engine.t if time is None else time
+        hit=self.selected_keyframe_target()
+        exists=False
+        if hit:
+            clip,start,length,local,groups=hit
+            exists=start<=t<start+length and t-start in keyframe_times(clip)
+        label="◆" if exists else "◇"
+        if self.add_key.text()!=label:self.add_key.setText(label)
+        if (hit and hit[-1]==("style",) and not self.engine.want_play
+                and self.right_stack.currentWidget() is self.overlay_inspector_scroll):
+            self.overlay_inspector.refresh_animated_values(t)
+
     def add_current_keyframe(self):
-
-        hit = self.selected_keyframe_clip()
-
-        if not hit:
-            return
-
+        hit=self.selected_keyframe_target()
+        if not hit:return
         self.engine.pause()
-
-        index, clip, local_time = hit
-
-        ensure_settings(clip)
-
-        for group in ("video", "adjustments"):
-
-            settings = evaluate_group(
-                clip,
-                group,
-                local_time
-            )
-
-            for key, value in settings.items():
-
-                add_keyframe(
-                    clip,
-                    group,
-                    key,
-                    local_time,
-                    value
-                )
-
-        self.engine.seek(
-            self.engine.clip_start(index) + local_time,
-            False
-        )
-
-        self.add_key.setText("◆")
-
+        self.checkpoint()
+        clip,start,length,local,groups=hit
+        if groups==("style",):
+            style=overlay_style(clip,start+local)
+            values={"style":{k:style[k] for k in DEFAULT_OVERLAY_STYLE}}
+        else:
+            ensure_settings(clip)
+            values={group:evaluate_group(clip,group,local) for group in groups}
+        for group,settings in values.items():
+            for key,value in settings.items():
+                if isinstance(value,(int,float)):
+                    add_keyframe(clip,group,key,local,value)
+        self.engine.seek(start+local,False)
+        self.refresh_keyframe_controls()
         self.timeline.canvas.update()
-
+        self.update_text_preview()
         self.save()
-
 
     def delete_current_keyframe(self):
-
-        hit = self.selected_keyframe_clip()
-
-        if not hit:
-            return
-
-        index, clip, local_time = hit
-
+        hit=self.selected_keyframe_target()
+        if not hit:return
+        clip,start,length,local,groups=hit
+        if local not in keyframe_times(clip):return
         self.engine.pause()
-
-        for group, properties in (
-            clip.get("keyframes", {}).items()
-        ):
-
-            for key in properties:
-
-                remove_keyframe(
-                    clip,
-                    group,
-                    key,
-                    local_time
-                )
-
+        self.checkpoint()
+        for group in groups:
+            for key in clip.get("keyframes",{}).get(group,{}):
+                remove_keyframe(clip,group,key,local)
         self.engine.apply_clip_settings()
-
-        self.add_key.setText("◇")
-
+        self.refresh_keyframe_controls()
         self.timeline.canvas.update()
-
+        self.update_text_preview()
         self.save()
 
+    def jump_keyframe(self,direction):
+        hit=self.selected_keyframe_target()
+        if not hit:return
+        clip,start,length,local,groups=hit
+        times=[t for t in keyframe_times(clip) if 0<=t<length]
+        targets=[t for t in times if (t<local if direction<0 else t>local)]
+        if targets:
+            self.engine.seek(start+(max(targets) if direction<0 else min(targets)),False)
+            self.refresh_keyframe_controls()
 
-    def jump_keyframe(self, direction):
-
-        hit = self.selected_keyframe_clip()
-
-        if not hit:
-            return
-
-        index, clip, local_time = hit
-
-        times = keyframe_times(clip)
-
-        if direction < 0:
-
-            targets = [
-                t for t in times
-                if t < local_time
-            ]
-
-            if not targets:
-                return
-
-            target = max(targets)
-
-        else:
-
-            targets = [
-                t for t in times
-                if t > local_time
-            ]
-
-            if not targets:
-                return
-
-            target = min(targets)
-
-        self.engine.seek(
-            self.engine.clip_start(index) + target,
-            False
-        )
     def inspector_changed(self, group, key, value):
         if hasattr(self,"render_cache"):self.render_cache.note_activity()
         self.saved.setText("Unsaved changes")
@@ -805,6 +765,7 @@ class EditorWindow(QMainWindow):
 
             item["start"] = start + shift
             item["duration"] = length - shift
+            if item.get("type")=="overlay":trim_overlay_keyframes(item,shift,item["duration"])
 
         elif mode == "layer_right":
 
@@ -830,6 +791,7 @@ class EditorWindow(QMainWindow):
                 )
 
             item["duration"] = new_length
+            if item.get("type")=="overlay":trim_overlay_keyframes(item,0,new_length)
 
         if item.get("type") in ("overlay","audio"):
             from core.tracks import get_track
@@ -884,6 +846,7 @@ class EditorWindow(QMainWindow):
         )
 
         self.inspector.select_clip(clip_id,self.selected_objects("video"))
+        self.refresh_keyframe_controls()
 
     def select_layer(self, item_id):
         self._property_edit=None
@@ -903,6 +866,7 @@ class EditorWindow(QMainWindow):
         elif item.get("type") == "overlay":
             self.right_stack.setCurrentWidget(self.overlay_inspector_scroll)
             self.overlay_inspector.select_overlay(item,self.selected_objects("overlay"))
+            self.refresh_keyframe_controls()
         elif item.get("type") == "audio":
             self.right_stack.setCurrentWidget(self.audio_inspector)
             self.audio_inspector.select(item,self.selected_objects("audio"))
@@ -916,6 +880,7 @@ class EditorWindow(QMainWindow):
 
     def text_changed(self):
 
+        self.refresh_keyframe_controls()
         self.saved.setText("Unsaved changes")
 
         self.timeline.canvas.update()
@@ -1178,7 +1143,8 @@ class EditorWindow(QMainWindow):
                 template=self.caption_options[
                     "template"
                 ],
-                source_id=self.caption_source_id
+                source_id=self.caption_source_id,
+                font=self.caption_options.get("font", "Arial")
             )
 
             self.timeline.refresh()
@@ -1533,6 +1499,9 @@ class EditorWindow(QMainWindow):
             right=deepcopy(item);right['id']=uuid4().hex;right['start']=t;right['duration']-=offset
             if right.get('media_type') in ('audio','video'): right['source_in']=right.get('source_in',0)+round(offset*clip_speed(right))
             item['duration']=offset
+            if item.get("type")=="overlay":
+                trim_overlay_keyframes(item,0,offset)
+                trim_overlay_keyframes(right,offset,right["duration"])
             get_track(self.project,item['track'])['items'].append(right)
             self.finish_bulk_edit()
             return
@@ -1754,7 +1723,11 @@ class EditorWindow(QMainWindow):
                 if item.get('auto_caption') or not 100<=offset<=item['duration']-100: continue
                 right = deepcopy(item); right['id']=uuid4().hex; right['start']=t; right['duration']-=offset
                 if right.get('media_type') in ('video','audio'): right['source_in']=right.get('source_in',0)+round(offset*clip_speed(right))
-                item['duration']=offset; track['items'].append(right)
+                item['duration']=offset
+                if item.get("type")=="overlay":
+                    trim_overlay_keyframes(item,0,offset)
+                    trim_overlay_keyframes(right,offset,right["duration"])
+                track['items'].append(right)
         self.finish_bulk_edit()
 
     def on_time(self, t):
@@ -1769,25 +1742,7 @@ class EditorWindow(QMainWindow):
 
         self.project["playhead"] = t / 1000
 
-        hit = self.selected_keyframe_clip()
-
-        if hit:
-
-            index, clip, local_time = hit
-
-            start = self.engine.clip_start(index)
-            end = start + clip_duration(clip)
-
-            exists = (
-                start <= t < end
-                and local_time in keyframe_times(clip)
-            )
-
-            label = "◆" if exists else "◇"
-        else:
-            label = "◇"
-        if self.add_key.text() != label:
-            self.add_key.setText(label)
+        self.refresh_keyframe_controls(t)
         if not self.engine.want_play:
             self.update_text_preview()
     def rename(self):

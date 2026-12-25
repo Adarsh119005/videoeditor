@@ -14,6 +14,7 @@ import shutil
 from config import CACHE_DIR
 from core.editing import clip_duration,clip_speed
 from core.media import media_kind
+from core.keyframes import constant_group
 from core.background import resolved_clip
 from engine.export_video import graphics_size,normalized_options,RESOLUTIONS,FPS_OPTIONS
 
@@ -54,6 +55,8 @@ def label(p):
 
 def adjusted_clip(clip):
     if media_kind(clip)!="video":return False
+    static=constant_group(clip,"adjustments")
+    if static is not None:return any(static.values())
     if any(clip.get("adjustments",{}).values()):return True
     return any(frame.get("value",0) for frames in clip.get("keyframes",{}).get("adjustments",{}).values()
                for frame in frames)
@@ -82,6 +85,7 @@ class CacheSpec:
     first_frame:int
     frames:int
     source_stamp:tuple
+    alternate_keys:tuple=()
 
     @property
     def first_time(self):return self.first_frame*1000/self.profile["fps"]
@@ -107,13 +111,28 @@ def make_spec(project,clip,start,p):
         source=_identity(path)
         # Only material that changes the graded video contributes to the key.
         # Text, audio, overlay, rotation and transform edits keep it valid.
-        key=_digest({"version":CACHE_VERSION,"source":source,
-                     "trim":[int(mi),int(mo)],"speed":clip_speed(clip),
-                     "length":length,"phase":first*1000-int(start)*fps,"frames":frames,
-                     "canvas":canvas,"profile":p,"adjustments":clip.get("adjustments",{}),
-                     "keyframes":clip.get("keyframes",{}).get("adjustments",{})})
+        adjustments=dict(clip.get("adjustments",{}))
+        keyed=clip.get("keyframes",{}).get("adjustments",{})
+        static=constant_group(clip,"adjustments")
+        if static is not None:
+            # The true evaluated grade is independent of redundant keys
+            # added by transform animation; share an identical static cache.
+            adjustments=static
+            keyed={}
+        if not adjustments.get("blur"):adjustments.pop("blur",None)
+        # Cache frames are rendered on graphics_size(), not at the final
+        # encoder size. 1080p and 1440p/2160p often have the exact same
+        # canvas; share only when dimensions and all other settings match.
+        canonical={**p,"resolution":1080} if p["resolution"]>1080 and canvas==graphics_size(project,{**p,"resolution":1080}) else p
+        payload={"version":CACHE_VERSION,"source":source,
+                 "trim":[int(mi),int(mo)],"speed":clip_speed(clip),
+                 "length":length,"phase":first*1000-int(start)*fps,"frames":frames,
+                 "canvas":canvas,"profile":canonical,"adjustments":adjustments,
+                 "keyframes":keyed}
+        key=_digest(payload)
+        alternate=() if canonical==p else (_digest({**payload,"profile":p}),)
         c=deepcopy(clip);c["start"]=int(start);c["duration"]=length
-        return CacheSpec(key,c,p,tuple(canvas),int(start),length,first,frames,source)
+        return CacheSpec(key,c,p,tuple(canvas),int(start),length,first,frames,source,alternate)
     except (OSError,ValueError,TypeError,KeyError,OverflowError):
         return None
 
@@ -137,20 +156,22 @@ def paths(key,directory=None):
 
 def lookup(spec,directory=None):
     if spec is None:return None
-    try:
-        video,meta=paths(spec.key,directory)
-        m=json.loads(meta.read_text(encoding="utf-8"))
-        if (m.get("version")!=CACHE_VERSION or m.get("key")!=spec.key
-                or m.get("frames")!=spec.frames or m.get("fps")!=spec.profile["fps"]
-                or not isinstance(m.get("opaque"),bool)
-                or video.stat().st_size!=m["bytes"] or m["bytes"]<=0):
-            return None
-        w,h=int(m["width"]),int(m["height"])
-        if not (2<=w<=spec.canvas[0] and 2<=h<=spec.canvas[1]):
-            return None
-        return {**m,"path":str(video)}
-    except (OSError,ValueError,KeyError,TypeError,OverflowError):
-        return None
+    for key in (spec.key,*spec.alternate_keys):
+        try:
+            video,meta=paths(key,directory)
+            m=json.loads(meta.read_text(encoding="utf-8"))
+            if (m.get("version")!=CACHE_VERSION or m.get("key")!=key
+                    or m.get("frames")!=spec.frames or m.get("fps")!=spec.profile["fps"]
+                    or not isinstance(m.get("opaque"),bool)
+                    or video.stat().st_size!=m["bytes"] or m["bytes"]<=0):
+                continue
+            w,h=int(m["width"]),int(m["height"])
+            if not (2<=w<=spec.canvas[0] and 2<=h<=spec.canvas[1]):
+                continue
+            return {**m,"path":str(video)}
+        except (OSError,ValueError,KeyError,TypeError,OverflowError):
+            continue
+    return None
 
 
 def summary(project,p,directory=None):

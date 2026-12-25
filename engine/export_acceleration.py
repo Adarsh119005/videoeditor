@@ -10,6 +10,7 @@ import subprocess
 import numpy as np
 
 from core.adjustments import DEFAULT_ADJUSTMENTS
+from core.keyframes import constant_group
 
 
 def strengths(settings):
@@ -87,15 +88,20 @@ class NativeAdjustmentCache:
             except (OSError,subprocess.SubprocessError):
                 pass
 
-    def filter_for(self,item):
+    def filter_for(self,item,prefer_native=False):
         if not self.supports_lut:return None
-        if any(item.get("keyframes",{}).get("adjustments",{}).values()):return None
-        settings=item.get("adjustments",{})
+        settings=constant_group(item,"adjustments")
+        if settings is None:return None
+        if settings.get("blur",0):return None
         if not any(settings.values()):return None
         if any(k not in DEFAULT_ADJUSTMENTS and v for k,v in settings.items()):return None
         temp,tint,exp,contrast,highlights,brilliance,sat,sharp,clarity,fade,particles,vignette=strengths(settings)
         if clarity or particles or vignette or (sharp and not self.supports_sharpen):
             return None
+        # A 16-bit RGB LUT followed by convolution is expensive in a decoder
+        # that must ship RGBA back to Python. Use the tiled CPU renderer
+        # there, unless the whole timeline remains native.
+        if sharp and any((highlights,brilliance,sat)) and not prefer_native:return None
         # Very steep colour-space clipping followed by a strong spatial
         # kernel can amplify dense LUT interpolation error. Preserve these
         # extreme combinations with the full-precision CPU renderer instead.
@@ -277,12 +283,97 @@ class TiledColourProcessor:
                 self._finish(rgb,rgba,y0,y1,fg,fl,fade,particles,vignette,mask)
 
 
+class OpenCVColourProcessor:
+    """Optional SIMD colour path using the project's existing OpenCV dependency.
+
+    No approximated/quantized keyframe values. The same floating-point
+    curves and replicated-edge sharpen kernel are evaluated on every
+    distinct frame. A built-in pixel check disables incompatible builds.
+    """
+    def __init__(self,reference,cv):
+        self.reference=reference
+        self.cv=cv
+        self.lut_key=None
+        self.lut=None
+
+    def supports(self,settings):
+        # Spatial clarity, grain and vignette retain the tested tiled path.
+        return not any(settings.get(k,0) for k in ("clarity","particles","vignette"))
+
+    def process(self,rgba,settings):
+        cv=self.cv
+        temp,tint,exp,contrast,highlights,brilliance,sat,sharp,_,fade,_,_=strengths(settings)
+        sg,cg,fg,fl=gains(temp,tint,exp,contrast,sat,fade)
+        key=(temp,tint,exp,contrast)
+        if self.lut_key!=key:
+            self.lut=channel_curves(np.arange(256,dtype=np.float32)[:,None]/255.,temp,tint,exp,cg)
+            self.lut_key=key
+        # Independent channel curves, no neighborhood calculations:
+        # one native lookup for all pixels, including unchanged alpha.
+        if not any((highlights,brilliance,sat,sharp)):
+            lookup=np.empty((1,256,4),dtype=np.uint8)
+            lookup[0,:,:3]=np.rint(np.clip(self.lut*fg+fl,0.,1.)*255.).astype(np.uint8)
+            lookup[0,:,3]=np.arange(256,dtype=np.uint8)
+            rgba[:]=cv.LUT(rgba,lookup)
+            return
+        rgb_lut=self.lut.reshape(1,256,3)
+        h,w=rgba.shape[:2]
+        # Keep only strips and one original halo row resident: even 4K
+        # sources don't create multiple huge float RGB buffers.
+        prior=None
+        a=sharp*2.75/8.
+        kernel=np.array([[0,-a,0],[-a,1+4*a,-a],[0,-a,0]],np.float32)
+        lum_weights=np.array([[.2126,.7152,.0722]],np.float32)
+        sat_matrix=np.eye(3,dtype=np.float32)*sg+(1.-sg)*np.repeat(lum_weights,3,axis=0)
+        for y0 in range(0,h,96):
+            y1=min(h,y0+96);lo=max(0,y0-int(bool(sharp)));hi=min(h,y1+int(bool(sharp)))
+            src=rgba[lo:hi]
+            if prior is not None:
+                src=src.copy();src[0]=prior
+            if sharp and y1<h:prior=rgba[y1-1].copy()
+            rgb=cv.LUT(cv.cvtColor(src,cv.COLOR_RGBA2RGB),rgb_lut)
+            if highlights:
+                lum=cv.transform(rgb,lum_weights).reshape(rgb.shape[:2]+(1,))
+                rgb+=(lum*lum)*highlights*.48
+            if brilliance:
+                lum=cv.transform(rgb,lum_weights).reshape(rgb.shape[:2]+(1,))
+                rgb+=(1.-lum)**2*brilliance*.36
+            if sat:rgb=cv.transform(rgb,sat_matrix)
+            np.clip(rgb,0.,1.,out=rgb)
+            if sharp:rgb=cv.filter2D(rgb,-1,kernel,borderType=cv.BORDER_REPLICATE)
+            rgb=rgb[y0-lo:y1-lo]
+            if fade:rgb*=fg;rgb+=fl
+            np.clip(rgb,0.,1.,out=rgb);rgb*=255.
+            rgba[y0:y1,:,:3]=cv.convertScaleAbs(rgb)
+
+def verified_opencv(reference):
+    try:
+        import cv2
+        # Avoid oversubscribing a dual-core laptop alongside FFmpeg.
+        cv2.setNumThreads(1)
+        fast=OpenCVColourProcessor(reference,cv2)
+        test=np.random.default_rng(42).integers(0,256,(101,63,4),dtype=np.uint8)
+        for settings in ({"temperature":23,"exposure":27,"fade":15},
+                         {"saturation":37,"contrast":22,"sharpen":70,"exposure":12},
+                         {"brilliance":-55,"highlights":90,"temperature":-34,"tint":16,"saturation":-70,"sharpen":150,"fade":25}):
+            expected=test.copy();actual=test.copy()
+            TiledColourProcessor(reference).process(expected,settings)
+            fast.process(actual,settings)
+            if np.max(np.abs(expected.astype(np.int16)-actual.astype(np.int16)))>1:
+                return None
+        return fast
+    except Exception:
+        # Missing/older OpenCV is not an export failure.
+        return None
+
+
 class FrameAdjuster:
     """Shared cached/direct-export frame grading, with exact duplicate reuse."""
     def __init__(self):
         from widgets.preview_filter import ColourProcessor
         self.reference=ColourProcessor()
         self.colour=TiledColourProcessor(self.reference)
+        self.fast_colour=verified_opencv(self.reference)
         self.last_raw=self.last_settings=self.last_adjusted=None
 
     def reset(self,seed):
@@ -295,12 +386,29 @@ class FrameAdjuster:
         reusable=not settings.get("particles",0)
         if reusable and frame is self.last_raw and settings==self.last_settings:
             return self.last_adjusted
-        result=frame.copy()
-        bits=result.bits()
-        if hasattr(bits,"setsize"):bits.setsize(result.sizeInBytes())
-        rgba=np.frombuffer(bits,dtype=np.uint8,count=result.sizeInBytes()).reshape(
-            result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
-        self.colour.process(rgba,settings)
+        result=frame
+        if any(v for k,v in settings.items() if k!="blur"):
+            result=frame.copy()
+            bits=result.bits()
+            if hasattr(bits,"setsize"):bits.setsize(result.sizeInBytes())
+            rgba=np.frombuffer(bits,dtype=np.uint8,count=result.sizeInBytes()).reshape(
+                result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
+            if self.fast_colour is not None and self.fast_colour.supports(settings):
+                try:self.fast_colour.process(rgba,settings)
+                except Exception:
+                    # Retry with the original pixels if a later OpenCV
+                    # call fails after processing one or more strips.
+                    self.fast_colour=None
+                    result=frame.copy()
+                    bits=result.bits()
+                    if hasattr(bits,"setsize"):bits.setsize(result.sizeInBytes())
+                    rgba=np.frombuffer(bits,dtype=np.uint8,count=result.sizeInBytes()).reshape(
+                        result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
+                    self.colour.process(rgba,settings)
+            else:self.colour.process(rgba,settings)
+        if settings.get("blur",0):
+            from widgets.media_blur import blur_image
+            result=blur_image(result,settings["blur"])
         if reusable:
             self.last_raw,self.last_settings,self.last_adjusted=frame,dict(settings),result
         else:

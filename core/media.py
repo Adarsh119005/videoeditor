@@ -16,7 +16,7 @@ def media_kind(item):
 def normalize_media_tracks(project):
     """Relocate legacy audio clips without losing their timeline start, trim or ID."""
     from core.tracks import ensure_tracks,find_free_track
-    from core.adjustments import DEFAULT_AUDIO
+    from core.audio_mix import audio_settings
     media={m.get('path'):m for m in project.get('media',[])}
     for m in media.values():
         kind=media_kind(m)
@@ -30,7 +30,7 @@ def normalize_media_tracks(project):
             track=find_free_track(project,'audio',start,length)
             item={**clip,'type':'audio','media_type':'audio','track':track['id'],
                   'start':start,'duration':length,'source_in':int(clip['in']),
-                  'audio':{**DEFAULT_AUDIO,**clip.get('audio',{})}}
+                  'audio':audio_settings(clip)}
             item.pop('in',None);item.pop('out',None)
             track['items'].append(item)
         else:

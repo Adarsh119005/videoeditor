@@ -33,6 +33,7 @@ from core.keyframes import (
     evaluate_group
 )
 from core.adjustments import ensure_settings
+from core.audio_mix import audio_settings
 from core.text import add_text
 from core.overlays import add_overlay, overlay_style, trim_overlay_keyframes, DEFAULT_OVERLAY_STYLE
 
@@ -210,7 +211,7 @@ class EditorWindow(QMainWindow):
         self.time=QLabel('00:00');controls.addWidget(self.time);controls.addStretch()
         self.play=self.icon_button('play','Play / Pause',self.engine.toggle);controls.addWidget(self.play);controls.addStretch()
         self.engine.playbackStateChanged.connect(self.update_play_icon)
-        vol=QSlider(Qt.Horizontal);vol.setRange(0,100);vol.setValue(70);vol.setFixedWidth(80);vol.valueChanged.connect(lambda v:self.engine.audio.setVolume(v/100));controls.addWidget(vol)
+        vol=QSlider(Qt.Horizontal);vol.setRange(0,100);vol.setValue(70);vol.setFixedWidth(80);vol.setToolTip("Preview listening volume only. Use Clip volume / Track volume in the inspector for final export.");vol.valueChanged.connect(lambda v:self.engine.audio.setVolume(v/100));controls.addWidget(vol)
                 # Preview quality
 
         self.quality_combo = QComboBox()
@@ -306,6 +307,9 @@ class EditorWindow(QMainWindow):
         self.overlay_inspector_scroll.setWidget(self.overlay_inspector)
         self.right_stack.addWidget(self.overlay_inspector_scroll)
         self.audio_inspector=AudioInspector()
+        self.audio_inspector.track_provider=lambda item:next(
+            (track for track in self.project.get("tracks",[])
+             if track.get("type")=="audio" and any(x is item for x in track.get("items",[]))),None)
         self.right_stack.addWidget(self.audio_inspector)
         self.audio_inspector.changed.connect(self.text_changed)
 
@@ -602,20 +606,28 @@ class EditorWindow(QMainWindow):
             self.engine.seek(min(self.engine.t,duration(self.project)),False)
             self.save()
             return
+        keyframe_changed=False
         if group in ("video","adjustments") and len(targets)==1:
             hit=self.selected_keyframe_clip()
             if hit:
                 index,clip,local_time=hit
                 # Individual animated edits retain their original keyframe behaviour.
                 if key=="reset":
-                    clip.get("keyframes",{}).pop(group,None)
+                    keyframe_changed=bool(clip.get("keyframes",{}).pop(group,None))
                 elif get_keyframes(clip,group,key):
                     add_keyframe(clip,group,key,local_time,value)
                     self.add_key.setText("◆")
+                    keyframe_changed=True
         # Never move the playhead to the primary item during a property edit.
         # The inspector already applied the property to every selected target.
+        if group=="adjustments":
+            slot=self.engine.standby if self.engine.waiting else self.engine.active
+            slot.widget.begin_interactive_adjustment()
         self.engine.apply_clip_settings()
-        self.timeline.canvas.update()
+        # The filmstrip and waveform don't change for a colour slider.
+        # Repaint the timeline only when keyframe markers or geometry changed.
+        if group!="adjustments" or keyframe_changed or key=="reset":
+            self.timeline.canvas.update()
 
     def add_text_layer(self):
 
@@ -979,6 +991,9 @@ class EditorWindow(QMainWindow):
         if e.clock_running() and not e.static_mode and all(size):
             label+=f" | {shown:.0f} fps"
             if decoded-shown>3:label+=f" (decode {decoded:.0f})"
+        surface=e.active.widget
+        if surface._filter_enabled:
+            label+=" | Adjust: "+surface.worker.backend
         if self.preview_status.text()!=label:self.preview_status.setText(label)
 
     def change_preview_quality(self, quality):
@@ -1471,7 +1486,7 @@ class EditorWindow(QMainWindow):
             except Exception as error:
                 QMessageBox.warning(self, 'Extract Audio', str(error)); return
             self.engine.pause(); self.checkpoint()
-            add_item(self.project, 'audio', start, end-start, path=clip['path'], name='Audio - '+clip['name'], media_type='audio', source_in=clip['in'], audio_track=clip.get('audio_track',0), speed=clip_speed(clip))
+            add_item(self.project, 'audio', start, end-start, path=clip['path'], name='Audio - '+clip['name'], media_type='audio', source_in=clip['in'], audio_track=clip.get('audio_track',0), speed=clip_speed(clip), audio=audio_settings(clip))
             clip['audio_extracted'] = True
             self.finish_bulk_edit()
 

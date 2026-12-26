@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from core.audio_tracks import set_track
 from core.editing import clip_speed
+from core.audio_mix import preview_gain
 
 
 SYNC_INTERVAL_MS = 50
@@ -160,6 +161,7 @@ class LayerAudio(QObject):
         # Keep currently relevant audio ready even when paused. Preload just
         # ahead of playback, not the entire project (important on low RAM).
         items = {}
+        item_tracks = {}
         for track in e.project.get("tracks", []):
             if track.get("type") not in ("audio","overlay") or track.get("muted") or (track.get("type")=="overlay" and track.get("hidden")):
                 continue
@@ -171,6 +173,7 @@ class LayerAudio(QObject):
                     start <= t or (running and start <= t + PRELOAD_MS)
                 ):
                     items[item["id"]] = item
+                    item_tracks[item["id"]] = track
 
         for uid in list(self.players):
             item = items.get(uid)
@@ -193,12 +196,8 @@ class LayerAudio(QObject):
             speed=clip_speed(item)
             if abs(slot.player.playbackRate()-speed)>1e-6: slot.player.setPlaybackRate(speed)
             target = int(item.get("source_in", 0) + (t-item["start"])*speed)
-            settings=item.get("audio",item.get("style",{}))
             local=t-item["start"]
-            volume=max(0,float(settings.get("volume",100))/100)
-            for key,elapsed in (("fade_in",local),("fade_out",item["duration"]-local)):
-                span=float(settings.get(key,0))*1000
-                if span>0: volume*=max(0,min(1,elapsed/span))
+            volume=preview_gain(item,item_tracks[uid],local,item["duration"])
             slot.output.setVolume(min(1,e.audio.master*volume))
             slot.update(
                 max(0, target),

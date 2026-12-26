@@ -111,6 +111,19 @@ class HomeWindow(QMainWindow):
             self.show_trash
         )
 
+        self.upscale_btn = QPushButton("↑   Video Upscaler")
+        self.upscale_btn.setObjectName("sidebarButton")
+        self.upscale_btn.clicked.connect(self.open_upscaler)
+        side_layout.addWidget(self.upscale_btn)
+        self.auto_edit_btn=QPushButton("✦   AI / Auto Edit")
+        self.auto_edit_btn.setObjectName("sidebarButton")
+        self.auto_edit_btn.clicked.connect(self.open_auto_edit)
+        side_layout.addWidget(self.auto_edit_btn)
+        self.badass_edit_btn = QPushButton("⚡   Badass Auto Edit")
+        self.badass_edit_btn.setObjectName("sidebarButton")
+        self.badass_edit_btn.clicked.connect(self.open_badass_edit)
+        side_layout.addWidget(self.badass_edit_btn)
+
         side_layout.addStretch()
 
         version = QLabel("Version 1.0.0")
@@ -252,6 +265,21 @@ class HomeWindow(QMainWindow):
         self.refresh()
 
     # ---------------- NAVIGATION ----------------
+
+    def open_upscaler(self):
+        from widgets.upscale_dialog import UpscaleDialog
+        dialog = UpscaleDialog(self)
+        dialog.exec()
+
+    def open_auto_edit(self):
+        from widgets.auto_edit_dialog import AutoEditDialog
+        dialog=AutoEditDialog(self.manager,self)
+        if dialog.exec() and dialog.project:
+            self.projectOpened.emit(dialog.project)
+
+    def open_badass_edit(self):
+        from widgets.badass_edit_dialog import BadassEditDialog
+        BadassEditDialog(self).exec()
 
     def show_home(self):
 

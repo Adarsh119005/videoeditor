@@ -94,11 +94,15 @@ class ExportDialog(QDialog):
         self.encoder=self.combo([("Auto (hardware if available)","auto"),("CPU only","cpu")],"auto")
         self.encoder.setToolTip("Test the GPU video encoder at the selected resolution and FPS. If unavailable or it fails, use CPU. Hardware changes encoding/compression, not timeline effects.")
         vf.addRow("Encoder",self.encoder)
+        self.render_mode=self.combo([("Fast (native FFmpeg)","fast"),("Accurate (original precision)","accurate")],"fast")
+        self.render_mode.setToolTip("Fast: native filters, sparse static graphics and bounded-memory clip batches when supported. Moderate color grades use an 8-bit RGB path with small rounding differences. Complex or animated effects use the existing renderer. Resolution, frame rate and bitrate are unchanged.")
+        vf.addRow("Render mode",self.render_mode)
         self.format=self.combo([("MP4","mp4"),("MOV","mov"),("MKV","mkv")],"mp4");vf.addRow("Container",self.format)
         self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],self.cache_profile["fps"]);vf.addRow("Frame rate",self.fps)
         self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");self.hq_scale.setChecked(self.cache_profile["hq_scale"]);vf.addRow(self.hq_scale)
         self.optical=QCheckBox("Optical Flow (60 fps)");self.optical.setChecked(bool(self.cache_profile["optical"]));vf.addRow(self.optical)
-        self.flow_quality=self.combo([("Fast","fast"),("Fastest (540p motion)","fastest"),("High quality (slow)","quality")],self.cache_profile["optical"] or "fast")
+        self.flow_quality=self.combo([("Balanced (DIS / FFmpeg)","fast"),("Fastest (low-memory motion)","fastest"),("High quality (FFmpeg, slow)","quality")],self.cache_profile["optical"] or "fast")
+        self.flow_quality.setToolTip("Fastest: low-resolution motion for weaker PCs; original decoded frames are retained. Balanced: higher-resolution motion and detail. DIS uses OpenCV for eligible exports up to 1080p; FFmpeg is the fallback and handles higher resolutions. High quality uses slower FFmpeg interpolation. Optical Flow only affects eligible videos at 60 fps.")
         vf.addRow("Motion quality",self.flow_quality)
         color=QLabel("Rec. 709 SDR");color.setStyleSheet("color:#9ea7a5;");vf.addRow("Color space",color)
         self.use_cache=QCheckBox("Use ready adjustment cache");self.use_cache.setChecked(True)
@@ -130,13 +134,13 @@ class ExportDialog(QDialog):
         self.go=QPushButton("Export");self.go.setObjectName("exportPrimary");self.go.clicked.connect(self.start_or_open);footer.addWidget(self.go);root.addLayout(footer)
         self.controls=(self.name,self.folder,self.browse_button,self.video,self.audio,self.video_options,self.audio_options)
         for widget in (self.video,self.audio,self.optical,self.hq_scale,self.use_cache):widget.toggled.connect(self.update_options)
-        for widget in (self.resolution,self.bitrate,self.codec,self.encoder,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality):
+        for widget in (self.resolution,self.bitrate,self.codec,self.encoder,self.format,self.fps,self.audio_format,self.audio_bitrate,self.flow_quality,self.render_mode):
             widget.currentIndexChanged.connect(self.update_options)
         self.name.textChanged.connect(self.update_options)
         self.folder.textChanged.connect(self.update_options)
         self.proc=QProcess(self);self.proc.readyReadStandardOutput.connect(self.read);self.proc.readyReadStandardError.connect(self.errors)
         self.proc.finished.connect(self.export_finished);self.proc.errorOccurred.connect(self.error)
-        self.encoder_label="";self.cache_label="";self.err=self.buffer='';self.total=max(1,duration_ms(self.project)*1000)
+        self.encoder_label="";self.motion_label="";self.cache_label="";self.render_path_label="";self.err=self.buffer='';self.total=max(1,duration_ms(self.project)*1000)
         self.update_options()
     @staticmethod
     def combo(values,default):
@@ -147,7 +151,7 @@ class ExportDialog(QDialog):
         return normalized_options(dict(resolution=self.resolution.currentData(),fps=self.fps.currentData(),
             codec=self.codec.currentData(),format=self.format.currentData(),bitrate=self.bitrate.currentData(),encoder=self.encoder.currentData(),
             audio_format=self.audio_format.currentData(),audio_bitrate=self.audio_bitrate.currentData(),
-            hq_scale=self.hq_scale.isChecked()))
+            hq_scale=self.hq_scale.isChecked(),render_mode=self.render_mode.currentData()))
     def selected_cache_profile(self):
         optical=self.flow_quality.currentData() if self.fps.currentData()==60 and self.optical.isChecked() else False
         return profile_for_export(self.options(),optical)
@@ -241,7 +245,7 @@ class ExportDialog(QDialog):
                 use_render_cache=self.use_cache.isChecked(),render_cache_dir=str(self.cache_directory)),ensure_ascii=False),encoding='utf-8')
         except Exception as error:
             self.cleanup();QMessageBox.warning(self,"Export",str(error));return
-        self.cancelled=False;self.encoder_label="";self.cache_label="";self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
+        self.cancelled=False;self.encoder_label="";self.motion_label="";self.cache_label="";self.render_path_label="";self.err=self.buffer='';self.stage=1;self.stage_count=len(requested)
         self.progress.setValue(0);self.set_phase('rendering');self.status.setText("Preparing export…")
         worker=Path(__file__).resolve().parents[1]/'engine'/'export_worker.py'
         self.proc.start(sys.executable,[str(worker),str(self.job)])
@@ -258,6 +262,15 @@ class ExportDialog(QDialog):
                 self.encoder_label=line.split("=",1)[1]
                 self.cache_label=""
                 self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | {self.encoder_label}")
+            elif line.startswith("EXPORT_RENDER_PATH="):
+                self.render_path_label=line.split("=",1)[1]
+                self.status.setText(" | ".join(s for s in (f"Exporting video ({self.stage}/{self.stage_count})…",self.encoder_label,self.render_path_label,self.motion_label) if s))
+            elif line.startswith("EXPORT_GPU_COLOR="):
+                self.encoder_label+=" | "+line.split("=",1)[1]
+                self.status.setText(" | ".join(s for s in (f"Exporting video ({self.stage}/{self.stage_count})…",self.encoder_label,self.render_path_label,self.motion_label) if s))
+            elif line.startswith("EXPORT_MOTION="):
+                self.motion_label=line.split("=",1)[1]
+                self.status.setText(" | ".join(s for s in (f"Exporting video ({self.stage}/{self.stage_count})…",self.encoder_label,self.render_path_label,self.motion_label) if s))
             elif line.startswith("EXPORT_RETRY="):
                 self.progress.setValue(int(100*(self.stage-1)/self.stage_count))
                 self.status.setText(line.split("=",1)[1])
@@ -266,7 +279,7 @@ class ExportDialog(QDialog):
                     n,total=map(int,line.split("=",1)[1].split("/"))
                     if total:
                         self.cache_label=f"Reused cache: {n}/{total}"
-                        self.status.setText(f"Exporting video ({self.stage}/{self.stage_count})… | {self.encoder_label} | {self.cache_label}")
+                        self.status.setText(" | ".join(s for s in (f"Exporting video ({self.stage}/{self.stage_count})…",self.encoder_label,self.render_path_label,self.motion_label,self.cache_label) if s))
                 except ValueError:pass
             elif line.startswith('out_time_us='):
                 try:
@@ -297,6 +310,11 @@ class ExportDialog(QDialog):
             if path:
                 try:path.unlink(missing_ok=True)
                 except OSError:pass
+                if path in self.temps:
+                    for folder in path.parent.glob(path.name+"-work-*"):
+                        try:
+                            if folder.is_dir() and not folder.is_symlink():shutil.rmtree(folder)
+                        except OSError:pass
     def export_finished(self,code,status):
         if self.phase!='rendering':return
         self.read();self.errors()

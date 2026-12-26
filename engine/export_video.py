@@ -8,6 +8,7 @@ from core.background import resolved_clip,resolved_overlay
 from core.editing import duration,main_duration,clip_duration,clip_speed
 from core.media import media_kind,IMAGE_EXT
 from core.tracks import main_clip_audio_muted
+from core.audio_mix import clip_gain,fade_lengths,main_audio_track
 
 IMAGES=IMAGE_EXT
 SIZES={'16:9':(1920,1080),'9:16':(1080,1920),'1:1':(1080,1080),'4:3':(1440,1080),'3:4':(1080,1440),'4:5':(1080,1350),'21:9':(2520,1080)}
@@ -38,7 +39,9 @@ def normalized_options(options=None):
     if audio_bitrate not in (128,192,256,320): raise ValueError('Unsupported audio bitrate.')
     encoder=opts.get("encoder","auto")
     if encoder not in ("auto","cpu"):raise ValueError("Unsupported encoder mode.")
-    return dict(resolution=res,fps=fps,codec=codec,format=fmt,bitrate=quality,encoder=encoder,
+    render_mode=opts.get("render_mode","fast")
+    if render_mode not in ("fast","accurate"):raise ValueError("Unsupported render mode.")
+    return dict(resolution=res,fps=fps,codec=codec,format=fmt,bitrate=quality,encoder=encoder,render_mode=render_mode,
                 audio_format=afmt,audio_bitrate=audio_bitrate,hq_scale=bool(opts.get('hq_scale',False)))
 
 def output_size(project,options=None):
@@ -50,7 +53,7 @@ def output_size(project,options=None):
 
 def overlay_size(project,options=None):
     w,h=output_size(project,options)
-    factor=min(1,540/min(w,h))
+    factor=min(1,360/min(w,h))
     return max(2,round(w*factor/2)*2),max(2,round(h*factor/2)*2)
 
 def graphics_size(project,options=None):
@@ -90,7 +93,8 @@ def probe(path,executable):
 
 def motion_filter(optical):
     if optical=='quality':return 'minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1'
-    return 'minterpolate=fps=60:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:search_param=12:vsbmc=0'
+    search=4 if optical=='fastest' else 8
+    return f'minterpolate=fps=60:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:search_param={search}:vsbmc=0'
 
 def needs_composite(project):
     from core.adjustments import DEFAULT_VIDEO
@@ -167,20 +171,19 @@ class Graph:
     def streams(self,path):
         if path not in self.cache:self.cache[path]=probe(path,self.ffprobe)
         return self.cache[path]
-    def input(self,path,start,length,image=False):
+    def input(self,path,start,length,image=False,audio_only=False):
         i=self.n;self.n+=1
-        self.args+=['-threads','2']+(['-loop','1','-framerate',str(self.fps)] if image else ['-ss',str(start)])+['-t',str(length),'-i',str(Path(path).resolve())]
+        self.args+=['-threads','2']+(['-vn','-sn','-dn'] if audio_only else [])+(['-loop','1','-framerate',str(self.fps)] if image else ['-ss',str(start)])+['-t',str(length),'-i',str(Path(path).resolve())]
         return i
-    def audio(self,path,start,length,offset,item,idx=None,required=False,speed=1.0,source_length=None):
+    def audio(self,path,start,length,offset,item,idx=None,required=False,speed=1.0,source_length=None,track=None):
         streams=[s for s in self.streams(path) if s['codec_type']=='audio']
         if not streams:
             if required:raise ValueError('No audio stream in '+str(path))
             return
         num=max(0,min(len(streams)-1,int(item.get('audio_track',0))))
-        if idx is None:idx=self.input(path,start,source_length if source_length is not None else length*speed)
+        if idx is None:idx=self.input(path,start,source_length if source_length is not None else length*speed,audio_only=True)
         label='mix'+str(len(self.mix))
-        settings=item.get('audio',item.get('style',{}))
-        volume=max(0,float(settings.get('volume',100))/100)
+        volume=clip_gain(item,track)
         chain=f'[{idx}:{streams[num]["index"]}]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo'
         # Keep atempo stages within their high-quality .5–2x range.
         tempo=float(speed)
@@ -190,8 +193,7 @@ class Graph:
             chain+=',atempo=0.5';tempo/=.5
         if abs(tempo-1)>1e-6:chain+=f',atempo={tempo:.8g}'
         chain+=f',volume={volume},apad,atrim=duration={length}'
-        for key,mode in [('fade_in','in'),('fade_out','out')]:
-            d=min(length,max(0,float(settings.get(key,0))))
+        for d,mode in zip(fade_lengths(item,length),("in","out")):
             if d:chain+=f',afade=t={mode}:st={0 if mode=="in" else length-d}:d={d}'
         chain+=f',adelay={max(0,round(offset*1000))}:all=1'
         self.filters.append(chain+f'[{label}]');self.mix.append(f'[{label}]')
@@ -210,7 +212,7 @@ class Graph:
                 elif media_kind(i)=='video':
                     if i.get('muted',True):continue
                 else:continue
-                self.audio(i['path'],i.get('source_in',0)/1000,i['duration']/1000,i['start']/1000,i,required=kind=='audio',speed=clip_speed(i))
+                self.audio(i['path'],i.get('source_in',0)/1000,i['duration']/1000,i['start']/1000,i,required=kind=='audio',speed=clip_speed(i),track=track)
     def finish_audio(self,require=False):
         if require and not self.mix:raise ValueError('There is no audible audio in this timeline.')
         self.filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={self.total}[silence]')
@@ -226,7 +228,7 @@ def build_audio_command(project,output,ffmpeg,ffprobe,options=None):
         # Audio-only export ignores visual BG/cache/filter settings, and uses
         # the original selected audio stream, trim and timeline offset.
         if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
-            g.audio(c['path'],c['in']/1000,length,start,c,speed=clip_speed(c),source_length=(c['out']-c['in'])/1000)
+            g.audio(c['path'],c['in']/1000,length,start,c,speed=clip_speed(c),source_length=(c['out']-c['in'])/1000,track=main_audio_track(project))
         start+=length
     g.layered_audio(project);g.finish_audio(require=True)
     fmt=o['audio_format'];kbps=str(o['audio_bitrate'])+'k'
@@ -237,11 +239,12 @@ def build_audio_command(project,output,ffmpeg,ffprobe,options=None):
     return g.end()+['-map','[a]','-vn','-t',str(total),'-ar','48000','-ac','2']+enc+['-progress','pipe:1','-nostats',str(output)]
 
 def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,composite=False,
-                  encoder=None,native_grades=None,native_transforms=None):
+                  encoder=None,native_grades=None,native_transforms=None,video_only=False,graphics_manifest=None,duration_override_ms=None):
     validate(project,video=True)
-    o=normalized_options(options);w,h=output_size(project,o);fps=o['fps'];total=duration_ms(project)/1000
+    o=normalized_options(options);w,h=output_size(project,o);fps=o['fps'];total=(duration_ms(project) if duration_override_ms is None else duration_override_ms)/1000
     g=Graph(ffmpeg,ffprobe,fps,total);vlabels=[];start=0
     scaler='lanczos' if o['hq_scale'] else 'bicubic'
+    rgb_format='rgb24' if o['render_mode']=='fast' else 'rgba'
     fit=f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={scaler},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1'
     if composite:
         # The separate worker supplies the already-composited timeline.
@@ -254,9 +257,9 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
         v='v'
         for c in project.get('clips',[]):
             length=clip_duration(c)/1000
-            if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
+            if not video_only and media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 g.audio(c['path'],c['in']/1000,length,start,c,speed=clip_speed(c),
-                        source_length=(c['out']-c['in'])/1000)
+                        source_length=(c['out']-c['in'])/1000,track=main_audio_track(project))
             start+=length
     else:
         if needs_composite(project) and native_grades is None:
@@ -297,7 +300,7 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
                     source_label=f'[transformed{j}]'
                     chain='format=rgba'
                 else:source_label=f'[{idx}:{video["index"]}]'
-                chain+=',format=rgba,tpad=stop_mode=clone:stop_duration=0.2'
+                chain+=f',format={rgb_format},tpad=stop_mode=clone:stop_duration=0.2'
                 segment_fit='setsar=1'
             else:
                 chain=video_chain(video,w,h,fps,speed,optical,source_length,image,scaler)
@@ -306,41 +309,73 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
             label=f'v{j}'
             # Each segment gets exactly its allotted CFR interval. Extend a short
             # decoder tail rather than create black flashes at transitions.
-            segment_format='rgba' if native_grades is not None else 'yuv420p'
+            segment_format=rgb_format if native_grades is not None else 'yuv420p'
             g.filters.append(f'{source_label}{chain},{segment_fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format={segment_format}[{label}]')
             vlabels.append(f'[{label}]')
-            if media_kind(c)!='image' and not main_clip_audio_muted(project,c):
+            if not video_only and media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 same=path==c['path'] and mi==c['in']
                 g.audio(c['path'],c['in']/1000,length,start,c,idx=idx if same else None,
-                        speed=speed,source_length=(c['out']-c['in'])/1000)
+                        speed=speed,source_length=(c['out']-c['in'])/1000,track=main_audio_track(project))
             start+=length
         if total-start>0.000001 or not vlabels:
             j=len(vlabels);length=max(1/fps,total-start)
             bw,bh=graphics_size(project,o) if native_grades is not None else (w,h)
-            bf='rgba' if native_grades is not None else 'yuv420p'
+            bf=rgb_format if native_grades is not None else 'yuv420p'
             g.filters.append(f'color=c=black:s={bw}x{bh}:r={fps}:d={length},setsar=1,format={bf}[v{j}]');vlabels.append(f'[v{j}]')
         g.filters.append(''.join(vlabels)+f'concat=n={len(vlabels)}:v=1:a=0[base]')
         v='base'
-        if any(k in ('text','overlay') for k,i in layers(project)):
+        if graphics_manifest or any(k in ('text','overlay') for k,i in layers(project)):
             rw,rh=graphics_size(project,o);idx=g.n;g.n+=1
-            g.args+=['-f','rawvideo','-pixel_format','rgba','-video_size',f'{rw}x{rh}','-framerate',str(fps),'-i','pipe:0']
+            if graphics_manifest:
+                g.args+=['-threads','2','-f','concat','-safe','0','-i',str(Path(graphics_manifest).resolve())]
+                g.filters.append(f'[{idx}:v]fps={fps}:start_time=0,format=rgba[graphicframes]')
+                glabel='graphicframes'
+            else:
+                g.args+=['-f','rawvideo','-pixel_format','rgba','-video_size',f'{rw}x{rh}','-framerate',str(fps),'-i','pipe:0']
+                glabel=f'{idx}:v' 
             if native_grades is not None:
                 # Blend graphics at the same internal canvas size as the
                 # original compositor, then upscale the finished frame.
-                g.filters.append(f'[base][{idx}:v]overlay=shortest=0:eof_action=pass:format=rgb[combined]')
+                g.filters.append(f'[base][{glabel}]overlay=shortest=0:eof_action=pass:format=rgb[combined]')
                 v='combined'
             else:
-                g.filters.append(f'[{idx}:v]scale={w}:{h}:flags=bicubic,format=rgba[graphics]')
+                g.filters.append(f'[{glabel}]scale={w}:{h}:flags=bicubic,format=rgba[graphics]')
                 g.filters.append('[base][graphics]overlay=shortest=0:eof_action=pass:format=auto,format=yuv420p[v]');v='v'
         if native_grades is not None:
             g.filters.append(f'[{v}]scale={w}:{h}:flags={scaler},setsar=1,format=yuv420p[final]')
             v='final'
-    g.layered_audio(project);g.finish_audio()
+    if not video_only:
+        g.layered_audio(project);g.finish_audio()
     rate=video_bitrate(project,o)
     from engine.export_encoder import encoder_args
     enc=encoder_args(o,rate,encoder)+['-r',str(fps),'-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709',
          '-c:a','aac','-b:a',str(o['audio_bitrate'])+'k']
     if o['codec']=='h265':
         if o['format'] in ('mp4','mov'):enc+=['-tag:v','hvc1']
-    if o['format'] in ('mp4','mov'):enc+=['-movflags','+faststart']
-    return g.end()+['-map',f'[{v}]','-map','[a]','-t',str(total)]+enc+['-progress','pipe:1','-nostats',str(output)]
+    if o['format'] in ('mp4','mov'):
+        enc+=['-video_track_timescale','90000']
+        if not video_only:enc+=['-movflags','+faststart']
+    maps=['-map',f'[{v}]']+(['-an'] if video_only else ['-map','[a]'])
+    return g.end()+maps+['-t',str(total)]+enc+['-progress','pipe:1','-nostats',str(output)]
+
+
+def build_batch_mux_command(project,manifest,output,ffmpeg,ffprobe,options=None):
+    """Join already encoded video batches without rendering a second time;
+    mix original audio once on its original global project clock."""
+    o=normalized_options(options);total=duration_ms(project)/1000
+    g=Graph(ffmpeg,ffprobe,o["fps"],total)
+    g.args+=["-f","concat","-safe","0","-i",str(Path(manifest).resolve())]
+    g.n=1
+    start=0.
+    for c in project.get("clips",[]):
+        length=clip_duration(c)/1000
+        if media_kind(c)!="image" and not main_clip_audio_muted(project,c):
+            g.audio(c["path"],c["in"]/1000,length,start,c,speed=clip_speed(c),
+                    source_length=(c["out"]-c["in"])/1000,track=main_audio_track(project))
+        start+=length
+    g.layered_audio(project);g.finish_audio()
+    enc=["-c:v","copy","-c:a","aac","-b:a",str(o["audio_bitrate"])+"k"]
+    if o["format"] in ("mp4","mov"):
+        enc+=["-movflags","+faststart","-video_track_timescale","90000"]
+        if o["codec"]=="h265":enc+=["-tag:v","hvc1"]
+    return g.end()+["-map","0:v:0","-map","[a]","-t",str(total)]+enc+["-progress","pipe:1","-nostats",str(output)]

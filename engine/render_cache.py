@@ -18,7 +18,7 @@ from core.keyframes import constant_group
 from core.background import resolved_clip
 from engine.export_video import graphics_size,normalized_options,RESOLUTIONS,FPS_OPTIONS
 
-CACHE_VERSION=1
+CACHE_VERSION=2
 RENDER_DIR=CACHE_DIR/"adjustment_renders_v1"
 MAX_CACHE_BYTES=4*1024**3
 MIN_FREE_BYTES=1024**3
@@ -123,8 +123,12 @@ def make_spec(project,clip,start,p):
         # Cache frames are rendered on graphics_size(), not at the final
         # encoder size. 1080p and 1440p/2160p often have the exact same
         # canvas; share only when dimensions and all other settings match.
-        canonical={**p,"resolution":1080} if p["resolution"]>1080 and canvas==graphics_size(project,{**p,"resolution":1080}) else p
-        payload={"version":CACHE_VERSION,"source":source,
+        canonical={**p,"resolution":1080} if p["resolution"]>1080 and not p["optical"] and canvas==graphics_size(project,{**p,"resolution":1080}) else p
+        flow_backend = "ffmpeg"
+        if p["optical"] in ("fast","fastest") and p["resolution"]<=1080:
+            from engine.optical_flow import backend
+            if backend() is not None:flow_backend="dis"
+        payload={"version":CACHE_VERSION,"flow_backend":flow_backend,"source":source,
                  "trim":[int(mi),int(mo)],"speed":clip_speed(clip),
                  "length":length,"phase":first*1000-int(start)*fps,"frames":frames,
                  "canvas":canvas,"profile":canonical,"adjustments":adjustments,

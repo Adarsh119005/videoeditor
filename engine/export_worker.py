@@ -9,6 +9,7 @@ from core.editing import clip_duration,clip_speed
 from core.background import resolved_clip
 from core.keyframes import evaluate_group,constant_group
 from core.media import IMAGE_EXT,media_kind
+from engine.optical_flow import backend as flow_backend, eligible as flow_eligible, MotionStream, FlowError
 
 CHILDREN=set()
 def spawn(cmd,**kwargs):
@@ -71,8 +72,18 @@ class FrameReader:
         pix_fmt=str(v.get("pix_fmt",""))
         self.opaque=bool(pix_fmt) and not any(x in pix_fmt for x in ("rgba","bgra","argb","abgr","yuva","gbrap","pal","ya8","ya16","ayuv"))
         # Do not discard alpha from transparent overlay video via interpolation.
-        optical=job.get('optical') if main else False
-        chain=video_chain(v,self.w,self.h,fps,speed,optical,length,False)
+        optical=job.get('optical') if main and self.opaque else False
+        cv=(flow_backend() if not job.get("_disable_dis") and int(job.get("options",{}).get("resolution",1080))<=1080 and
+            flow_eligible(optical,fps,source_fps,speed,length,self.w,self.h,self.opaque) else None)
+        self.motion=None
+        if cv is not None:
+            # Decode at the retimed source cadence, not 60 duplicated frames.
+            # Python interpolates only the missing output frames. Grade AFTER
+            # interpolation, exactly like the native FFmpeg path.
+            rate=source_fps*speed
+            chain=f'setpts=(PTS-STARTPTS)/{speed:.12g},fps={rate:.12g}'
+        else:
+            chain=video_chain(v,self.w,self.h,fps,speed,optical,length,False)
         scaler='lanczos' if job.get('options',{}).get('hq_scale') else 'bicubic'
         scale=f'scale={self.w}:{self.h}:flags={scaler},setsar=1'
         # Without motion interpolation, do deterministic native scaling and
@@ -85,7 +96,7 @@ class FrameReader:
             base=chain+","+scale
             suffix=""
         tail=suffix+",tpad=stop_mode=clone:stop_duration=0.2"
-        native=acceleration.filter_for(item) if main and acceleration and self.opaque else None
+        native=acceleration.filter_for(item) if main and acceleration and self.opaque and cv is None else None
         # A native grade runs in this sequential decoder (not a giant graph
         # opening every source video simultaneously on a low-memory laptop).
         self.native_applied=bool(native)
@@ -98,12 +109,31 @@ class FrameReader:
         self.proc=spawn(self.cmd0+['-vf',used]+self.cmd1,stdout=subprocess.PIPE,
                         cwd=self.cwd)
         self.last=None;self.last_bytes=None;self.done=False
+        if cv is not None:
+            try:
+                self.motion=MotionStream(cv,self._read_motion_source,self.w,self.h,rate,fps,optical)
+                print("Optical flow: OpenCV DIS ("+str(optical)+")",file=sys.stderr,flush=True)
+            except Exception as exc:
+                kill(self.proc)
+                raise FlowError(str(exc)) from exc
+
+    def _read_motion_source(self):
+        size=self.w*self.h*4
+        data=read_exact(self.proc.stdout,size)
+        if len(data)==size:return data
+        if wait(self.proc)!=0 or data:
+            raise FlowError("Optical flow source decoder failed")
+        return None
 
     def next_image(self):
         from PySide6.QtGui import QImage
         if self.done:return self.last
         size=self.w*self.h*4
-        data=read_exact(self.proc.stdout,size)
+        if self.motion is not None:
+            data=self.motion.next_bytes()
+            if data is None:
+                raise FlowError("No frames for optical flow")
+        else:data=read_exact(self.proc.stdout,size)
         if len(data)!=size:
             code=wait(self.proc)
             if self.native_applied and self.last is None:
@@ -192,11 +222,11 @@ def _native_grades(job,main,options,folder,visual):
     from core.adjustments import DEFAULT_VIDEO
     from engine.export_acceleration import NativeAdjustmentCache
     from engine.render_cache import make_spec,lookup,profile_for_export
-    if not main or len(main)>4:return None
+    if not main:return None
     W,H=graphics_size(job["project"],options)
     profile=profile_for_export(options,job.get("optical",False))
-    acceleration=NativeAdjustmentCache(job["ffmpeg"],folder)
-    result=[];transforms=[]
+    acceleration=NativeAdjustmentCache(job["ffmpeg"],folder,fast=options.get("render_mode")=="fast")
+    result=[];transforms=[];stream_cache={}
     for c in main:
         grade=constant_group(c,"adjustments");transform=native_pan_zoom(c)
         if grade is None or transform is None:return None
@@ -205,7 +235,8 @@ def _native_grades(job,main,options,folder,visual):
             return None
         path=resolved_clip(c,strict=True)[0]
         if Path(path).resolve()!=Path(c["path"]).resolve():return None
-        streams=probe(path,job["ffprobe"])
+        if path not in stream_cache:stream_cache[path]=probe(path,job["ffprobe"])
+        streams=stream_cache[path]
         v=next((x for x in streams if x["codec_type"]=="video" and not x.get("disposition",{}).get("attached_pic")),None)
         if not v or min(int(v.get("width",0)),int(v.get("height",0)))<2:return None
         if v.get("sample_aspect_ratio","1:1") not in ("1:1","0:1","N/A"):return None
@@ -219,6 +250,81 @@ def _native_grades(job,main,options,folder,visual):
     return result,transforms
 
 
+def _uses_dis(job, main, options):
+    if job.get("_disable_dis") or job.get("optical") not in ("fast","fastest",True) or options["fps"]!=60 or options["resolution"]>1080:
+        return False
+    if flow_backend() is None:return False
+    from fractions import Fraction
+    for c in main:
+        if media_kind(c)!="video":continue
+        path,mi,mo=resolved_clip(c,strict=True)
+        try:
+            v=next(v for v in probe(path,job["ffprobe"]) if v["codec_type"]=="video" and not v.get("disposition",{}).get("attached_pic"))
+            pix=str(v.get("pix_fmt",""))
+            opaque=bool(pix) and not any(x in pix for x in ("rgba","bgra","argb","abgr","yuva","gbrap","pal","ya8","ya16","ayuv"))
+            sf=float(Fraction(v.get("avg_frame_rate","0/1")))
+            if flow_eligible(job["optical"],options["fps"],sf,clip_speed(c),(mo-mi)/1000,int(v["width"]),int(v["height"]),opaque):
+                return True
+        except (ValueError,ZeroDivisionError,StopIteration,KeyError,subprocess.SubprocessError):
+            continue
+    return False
+
+def _forward_batch_progress(cmd,folder,offset_us,limit_us):
+    proc=spawn(cmd,cwd=folder,stdout=subprocess.PIPE,text=True,bufsize=1)
+    try:
+        for line in proc.stdout:
+            if line.startswith("out_time_us="):
+                try:
+                    value=max(0,min(limit_us,int(line.split("=",1)[1])))
+                    print(f"out_time_us={offset_us+value}",flush=True)
+                except ValueError:pass
+        return wait(proc)
+    except BaseException:
+        kill(proc);raise
+
+def _native_batches(job,output,folder,options,encoder,main,plan,sparse):
+    """Bound decoder memory by rendering <=4 native clips at once.
+    Assemble batches using stream copy, and mix all audio only once."""
+    import shutil
+    from engine.export_video import build_batch_mux_command,video_bitrate,output_size
+    project=job["project"];fps=options["fps"];total=duration_ms(project)
+    # Temporary encoded video uses approximately one additional output size.
+    estimate=int(video_bitrate(project,options)*1000*total/1000/8*2)
+    if shutil.disk_usage(folder).free<estimate+256*1024**2:return None
+    grades,transforms=plan
+    batch_size=4 if options["resolution"]<1080 else 2
+    rows=["ffconcat version 1.0"];offset=0
+    print("EXPORT_RENDER_PATH=Native batches (bounded RAM)",flush=True)
+    for i in range(0,len(main),batch_size):
+        end=min(len(main),i+batch_size)
+        clips=main[i:end]
+        end_ms=total if end==len(main) else clips[-1]["start"]+clips[-1]["duration"]
+        length=end_ms-offset
+        if length<=0:return None
+        subset={**project,"clips":clips,"tracks":[]}
+        local_grades=grades[i:end];local_transforms=transforms[i:end]
+        if not any(local_grades) and all(t==("100","0","0") for t in local_transforms):
+            local_grades=local_transforms=None
+        file=Path(folder)/f"batch_{i:05d}.mp4"
+        manifest=None
+        if sparse:
+            start_frame=round(offset*fps/1000)
+            end_frame=math.ceil(end_ms*fps/1000)
+            manifest=sparse.manifest(start_frame,end_frame,name=f"batch_{i:05d}")
+        opts={**options,"format":"mp4"}
+        cmd=build_command(subset,file,job["ffmpeg"],job["ffprobe"],job.get("optical"),opts,
+                    encoder=encoder,native_grades=local_grades,native_transforms=local_transforms,
+                    video_only=True,graphics_manifest=manifest,duration_override_ms=length)
+        code=_forward_batch_progress(cmd,folder,offset*1000,length*1000)
+        if code!=0:return code
+        if not file.is_file() or not file.stat().st_size:return 1
+        rows.extend((f"file {file.name}",f"duration {math.ceil(length*fps/1000)/fps:.12f}"))
+        offset=end_ms
+    concat=Path(folder)/"batches.ffconcat";concat.write_text("\n".join(rows)+"\n",encoding="ascii")
+    print("EXPORT_RENDER_PATH=Joining video + final audio mix",flush=True)
+    cmd=build_batch_mux_command(project,concat,output,job["ffmpeg"],job["ffprobe"],options)
+    return wait(spawn(cmd,cwd=folder))
+
 class NativeRenderError(RuntimeError):pass
 
 
@@ -227,9 +333,18 @@ def render_video(job,output):
     options=normalized_options(job.get("options"))
     encoder,label=choose_encoder(job["ffmpeg"],job["project"],options)
     print("EXPORT_ENCODER="+label,flush=True)
-    with tempfile.TemporaryDirectory(prefix="videoeditor-export-") as folder:
+    # Keep large temporary batches on the chosen export drive, not C:.
+    # The dialog can also clean the unique directory after a forced cancel.
+    destination=Path(output).resolve()
+    with tempfile.TemporaryDirectory(prefix=destination.name+"-work-",dir=destination.parent) as folder:
         def attempt(selected):
             try:return _render_video(job,output,folder,selected)
+            except FlowError:
+                # Discard the temporary output and restart using native
+                # FFmpeg interpolation. Never silently publish partial video.
+                print("EXPORT_RETRY=DIS unavailable; restarting with FFmpeg optical flow…",flush=True)
+                job["_disable_dis"]=True
+                return _render_video(job,output,folder,selected)
             except NativeRenderError:
                 print("EXPORT_RETRY=Native layer rendering failed; using frame renderer…",flush=True)
                 return _render_video(job,output,folder,selected,allow_native=False)
@@ -261,29 +376,65 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
     aligned=not any(t*fps%1000 for t in boundaries[:-1])
     # Large projects use one active video decoder at all resolutions.
     # Opening dozens of 1440p decoder/filter contexts causes RAM pressure.
-    composite=(needs_composite(project) or not aligned or len(main)>4)
+    dis=_uses_dis(job,main,options)
+    if job.get("optical") and fps==60:
+        print("EXPORT_MOTION="+("DIS low-memory optical flow" if dis else "FFmpeg optical flow / native 60 fps"),flush=True)
+    composite=(needs_composite(project) or not aligned or len(main)>4 or dis)
     visual=[(k,i) for k,i in layers(project) if k in ('text','overlay')]
-    native_layered=False;cmd=None
-    if allow_native and composite and aligned and len(main)<=4:
-        grades=_native_grades(job,main,options,folder,visual)
-        if grades is not None:
+    native_layered=False;cmd=None;sparse=None;plan=None
+    if allow_native and aligned and not dis and main:
+        # Plan all eligible clips, rather than sending every long timeline
+        # with >4 cuts through a Python full-resolution frame pipe.
+        if composite and (len(main)<=4 or options["render_mode"]=="fast"):
+            plan=_native_grades(job,main,options,folder,visual)
+        can_native=(not composite or plan is not None)
+        if can_native and visual and options["render_mode"]=="fast":
+            try:
+                os.environ['QT_QPA_PLATFORM']='windows' if os.name=='nt' else 'offscreen'
+                from engine.sparse_graphics import prepare
+                sparse=prepare(job,visual,options,folder)
+                if sparse:
+                    print("EXPORT_RENDER_PATH=Sparse native graphics",flush=True)
+            except Exception as exc:
+                print("Sparse graphics unavailable: "+str(exc),file=sys.stderr,flush=True)
+                sparse=None
+        if plan is not None and len(main)>4 and options["render_mode"]=="fast" and (not visual or sparse):
+            try:
+                code=_native_batches(job,output,folder,options,encoder,main,plan,sparse)
+            except Exception as exc:
+                print("Native batch unavailable: "+str(exc),file=sys.stderr,flush=True)
+                code=1
+            if code==0:return 0
+            if code is not None:
+                print("EXPORT_RETRY=Native batch failed; using frame renderer…",flush=True)
+        elif plan is not None and len(main)<=4:
             print("EXPORT_CACHE=0/0",flush=True)
-            print("Native static-grade/pan-zoom export: no raw frame round trip",file=sys.stderr,flush=True)
-            native_grades,native_transforms=grades
+            print("EXPORT_RENDER_PATH=Native colour / transform",flush=True)
+            native_grades,native_transforms=plan
             cmd=build_command(project,output,job['ffmpeg'],job['ffprobe'],job.get('optical'),options,
-                              encoder=encoder,native_grades=native_grades,native_transforms=native_transforms)
-            if visual:
-                native_layered=True
-                composite=False
+                              encoder=encoder,native_grades=native_grades,native_transforms=native_transforms,
+                              graphics_manifest=sparse.manifest() if sparse else None)
+            if visual and not sparse:
+                native_layered=True;composite=False
             else:
                 code=wait(spawn(cmd,cwd=folder))
                 if code==0:return 0
                 cmd=None
                 print("EXPORT_RETRY=Native filter unavailable; using frame renderer…",flush=True)
+        elif not composite and sparse:
+            cmd=build_command(project,output,job['ffmpeg'],job['ffprobe'],job.get('optical'),options,
+                              encoder=encoder,graphics_manifest=sparse.manifest())
+            code=wait(spawn(cmd,cwd=folder))
+            if code==0:return 0
+            cmd=None
+            print("EXPORT_RETRY=Sparse graphics failed; using original graphics renderer…",flush=True)
     if cmd is None:
         cmd=build_command(project,output,job['ffmpeg'],job['ffprobe'],job.get('optical'),options,
                           composite=composite,encoder=encoder)
-    if not visual and not composite:return wait(spawn(cmd))
+    if not visual and not composite:
+        print("EXPORT_RENDER_PATH=Native FFmpeg",flush=True)
+        return wait(spawn(cmd))
+    print("EXPORT_RENDER_PATH="+("Native video + live graphics" if native_layered else "Frame compositor"),flush=True)
     os.environ['QT_QPA_PLATFORM']='windows' if os.name=='nt' else 'offscreen'
     from PySide6.QtWidgets import QApplication,QGraphicsScene
     from PySide6.QtCore import QRectF,Qt
@@ -309,9 +460,9 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
         def height(self):return h
     surface=Surface();readers={}
     acceleration=NativeAdjustmentCache(job['ffmpeg'],folder,
-        enabled=composite and any(adjusted_clip(c) for c in main))
+        enabled=composite and any(adjusted_clip(c) for c in main),fast=options.get('render_mode')=='fast')
     export_profile=profile_for_export(options,job.get("optical",False))
-    use_cache=job.get("use_render_cache",True)
+    use_cache=job.get("use_render_cache",True) and not job.get("_disable_dis")
     cache_dir=job.get("render_cache_dir")
     total_adjusted=sum(adjusted_clip(c) for c in main)
     cache_hits=0
@@ -344,7 +495,7 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         return painter
-    adjuster=FrameAdjuster()
+    adjuster=FrameAdjuster(enable_gpu=options["encoder"]=="auto")
     last_sig=None;main_idx=-1;main_reader=None;still=None
     reader_first_t=0.
     still_opaque=False;graphics_bounds=None
@@ -500,6 +651,7 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
     finally:
         if main_reader:main_reader.close()
         for r in readers.values():r.close()
+        adjuster.close()
 
 def main():
     job=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))

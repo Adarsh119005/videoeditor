@@ -71,10 +71,11 @@ def write_cube(path,settings,size=65):
 
 class NativeAdjustmentCache:
     """Small on-disk filter definitions, shared across identically edited clips."""
-    def __init__(self,ffmpeg,directory,enabled=True):
+    def __init__(self,ffmpeg,directory,enabled=True,fast=False):
         self.directory=Path(directory)
         self.cache={}
         self.enabled=enabled
+        self.fast=bool(fast)
         self.supports_lut=False
         self.supports_sharpen=False
         if enabled:
@@ -109,14 +110,20 @@ class NativeAdjustmentCache:
         slope=cg*2.**(exp*1.65)*max(1.,sg)*(1.+abs(highlights)*.96)*(1.+abs(brilliance)*.72)
         if any((highlights,brilliance,sat)) and slope*(1.+sharp*2.75)>14.:
             return None
-        key=tuple(strengths(settings))
+        fast=self.fast and slope*(1.+sharp*2.75)<=9.
+        key=(fast,)+tuple(strengths(settings))
         if key in self.cache:return self.cache[key]
         filters=[]
         # First convert in exactly the decoded RGB space used by the Qt path.
-        filters.append("format=rgba")
-        if sharp:
-            # High precision avoids quantization before the spatial kernel.
-            filters.append("format=gbrap16le")
+        if fast:
+            # Native 8-bit planar RGB convolution is much faster on CPUs
+            # with optimized SIMD. Keep the original cross sharpen kernel.
+            # This avoids the 16-bit/alpha round trips in the old graph.
+            filters.append("format=gbrp" if sharp else "format=rgb24")
+        else:
+            filters.append("format=rgba")
+            if sharp:
+                filters.append("format=gbrap16le")
         if any((temp,tint,exp,contrast,fade)) and not any((highlights,brilliance,sat)):
             _,cg,fg,fl=gains(temp,tint,exp,contrast,sat,fade)
             offsets=(temp*.20+tint*.09,-tint*.18,-temp*.20+tint*.09)
@@ -129,7 +136,7 @@ class NativeAdjustmentCache:
             filters.append("lutrgb="+":".join(expressions))
         elif any((temp,tint,exp,contrast,highlights,brilliance,sat,fade)):
             name="lut_"+hashlib.sha256(repr(key).encode()).hexdigest()[:16]+".cube"
-            try:write_cube(self.directory/name,settings)
+            try:write_cube(self.directory/name,settings,33 if fast else 65)
             except (OSError,ValueError):
                 self.cache[key]=None
                 return None
@@ -145,7 +152,7 @@ class NativeAdjustmentCache:
             # GBR planar channels, not luma-only; alpha is identity.
             conv=":".join(f"{i}m='{kernel}':{i}rdiv={divisor}" for i in range(3))
             filters.append("convolution="+conv)
-        filters.append("format=rgba")
+        if not fast:filters.append("format=rgba")
         result=",".join(filters)
         self.cache[key]=result
         return result
@@ -369,12 +376,27 @@ def verified_opencv(reference):
 
 class FrameAdjuster:
     """Shared cached/direct-export frame grading, with exact duplicate reuse."""
-    def __init__(self):
+    def __init__(self, enable_gpu=False):
         from widgets.preview_filter import ColourProcessor
         self.reference=ColourProcessor()
         self.colour=TiledColourProcessor(self.reference)
         self.fast_colour=verified_opencv(self.reference)
         self.last_raw=self.last_settings=self.last_adjusted=None
+        self.gpu=None
+        self.gpu_surface=None
+        self.gpu_verified=False
+        self.gpu_slow=False
+        if enable_gpu:
+            from widgets.gpu_colour import GPUColour, create_surface
+            self.gpu_surface=create_surface()
+            if self.gpu_surface is not None:self.gpu=GPUColour(self.gpu_surface)
+
+    def close(self):
+        if self.gpu is not None:self.gpu.close()
+        if self.gpu_surface is not None:
+            self.gpu_surface.destroy()
+            self.gpu_surface.deleteLater()
+        self.gpu=self.gpu_surface=None
 
     def reset(self,seed):
         self.reference.rng=np.random.default_rng(seed)
@@ -386,6 +408,43 @@ class FrameAdjuster:
         reusable=not settings.get("particles",0)
         if reusable and frame is self.last_raw and settings==self.last_settings:
             return self.last_adjusted
+        # Static grades still use the native FFmpeg pipeline when possible.
+        # The GPU shader is useful for per-frame changing spatial/colour
+        # effects, but not cheap LUT-only grades. Validate and compare once.
+        gpu_result=None
+        if (self.gpu is not None and not self.gpu_slow and
+            any(settings.get(k,0) for k in ("sharpen","saturation","highlights","brilliance","vignette"))
+            and self.gpu.supports(frame,settings)):
+            from time import perf_counter
+            from widgets.gpu_colour import matches_reference
+            key=frame.cacheKey()
+            gpu_result=self.gpu.render(frame,settings,key)
+            if gpu_result is not None and not self.gpu_verified:
+                # Measure a fresh upload/readback after shader warm-up.
+                start=perf_counter()
+                gpu_result=self.gpu.render(frame,settings,("probe",key))
+                gpu_time=perf_counter()-start
+                start=perf_counter()
+                reference=self._cpu_image(frame,{**settings,"blur":0})
+                cpu_time=perf_counter()-start
+                if gpu_result is None or not matches_reference(gpu_result,reference) or gpu_time>cpu_time*1.10:
+                    self.gpu_slow=True
+                    self.gpu.close()
+                    gpu_result=None
+                else:
+                    self.gpu_verified=True
+                    print("EXPORT_GPU_COLOR=OpenGL GPU adjustments",flush=True)
+        result=gpu_result if gpu_result is not None else self._cpu_image(frame,{**settings,"blur":0})
+        if settings.get("blur",0):
+            from widgets.media_blur import blur_image
+            result=blur_image(result,settings["blur"])
+        if reusable:
+            self.last_raw,self.last_settings,self.last_adjusted=frame,dict(settings),result
+        else:
+            self.last_raw=self.last_settings=self.last_adjusted=None
+        return result
+
+    def _cpu_image(self,frame,settings):
         result=frame
         if any(v for k,v in settings.items() if k!="blur"):
             result=frame.copy()
@@ -406,11 +465,4 @@ class FrameAdjuster:
                         result.height(),result.bytesPerLine())[:,:result.width()*4].reshape(result.height(),result.width(),4)
                     self.colour.process(rgba,settings)
             else:self.colour.process(rgba,settings)
-        if settings.get("blur",0):
-            from widgets.media_blur import blur_image
-            result=blur_image(result,settings["blur"])
-        if reusable:
-            self.last_raw,self.last_settings,self.last_adjusted=frame,dict(settings),result
-        else:
-            self.last_raw=self.last_settings=self.last_adjusted=None
         return result

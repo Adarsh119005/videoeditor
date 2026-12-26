@@ -238,7 +238,7 @@ class ColourProcessor:
         np.rint(rgb, out=rgb)
         rgba[..., :3] = rgb.astype(np.uint8)
 
-    def image(self, frame, settings, quality, viewport=None):
+    def decode_image(self, frame):
         try:
             image = frame.toImage()
             if image.isNull():
@@ -253,18 +253,37 @@ class ColourProcessor:
         if hasattr(frame, "mirrored") and frame.mirrored():
             image = image.mirrored(True, False)
 
+        return image
+
+    @staticmethod
+    def resize_image(image, quality, viewport=None, draft=False):
         # Use one high-quality resample before colour processing, preserving
         # the actual fitted preview size. This replaces the old fixed
         # 480x270 Medium cap and adaptive factor that caused blurry previews.
         if not isinstance(viewport, (tuple, list)):
             viewport = None
         w, h = preview_size(image.width(), image.height(), quality, viewport)
+        if draft:
+            # While the user is moving an adjustment slider, render a small
+            # sharp proxy of the CURRENT frame. After a brief idle interval
+            # the surface requests its normal quality again.
+            factor = min(1., 640./max(w,h))
+            w,h = max(1,round(w*factor)),max(1,round(h*factor))
         if (w, h) != (image.width(), image.height()):
             image = image.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
                                  Qt.TransformationMode.SmoothTransformation)
+        return image
+
+    def source_image(self, frame, quality, viewport=None):
+        return self.resize_image(self.decode_image(frame), quality, viewport)
+
+    def image(self, frame, settings, quality, viewport=None):
+        return self.grade_image(self.source_image(frame, quality, viewport), settings)
+
+    def grade_image(self, image, settings, fast=None):
         if not any(v for k,v in settings.items() if k!="blur"):
             return blur_image(image, settings.get("blur",0))
-        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        image = QImage(image).convertToFormat(QImage.Format.Format_RGBA8888)
         # Detach if conversion returned a shared image of the original frame.
         h, w = image.height(), image.width()
         bits = image.bits()  # writable bits also detach a shared QImage
@@ -272,7 +291,14 @@ class ColourProcessor:
             bits.setsize(image.sizeInBytes())
         data = np.frombuffer(bits, np.uint8, count=image.sizeInBytes())
         rgba = data.reshape(h, image.bytesPerLine())[:, :w*4].reshape(h,w,4)
-        self.process(rgba, settings)
+        if fast is not None and fast.supports(settings):
+            try:
+                fast.process(rgba, settings)
+            except Exception:
+                # Restore untouched input on failure.
+                raise
+        else:
+            self.process(rgba, settings)
         return blur_image(image, settings.get("blur",0))
 
 
@@ -288,12 +314,19 @@ class PreviewFilter(QObject):
         self._thread = None
         self._result = None
         self._notification_pending = False
+        self._surface = None
+        self._gpu_checked = False
+        self.backend = "Preparing"
 
-    def submit(self, frame, settings, quality, generation, viewport=None):
+    def submit(self, frame, settings, quality, generation, viewport=None, token=None, draft=False):
         with self._condition:
             if self._closed:
                 return
-            self._pending = (frame, dict(settings), quality, generation, viewport)
+            self._pending = (frame, dict(settings), quality, generation, viewport, token, bool(draft))
+            if not draft and not self._gpu_checked:
+                from widgets.gpu_colour import create_surface
+                self._surface = create_surface()
+                self._gpu_checked = True
             if self._thread is None:
                 self._thread = Thread(target=self._run, name="preview-colour", daemon=True)
                 self._thread.start()
@@ -333,36 +366,110 @@ class PreviewFilter(QObject):
         # A worker may be completing a frame. Signals are guarded below, and
         # the bounded wait prevents a slow decoder from freezing window close.
         if self._thread is not None:
-            self._thread.join(timeout=.25)
+            self._thread.join(timeout=1.0 if self._surface is not None else .25)
 
     def _run(self):
         processor = ColourProcessor()
+        from widgets.gpu_colour import GPUColour, matches_reference
+        gpu = None
+        gpu_verified = False
+        fast = None
+        fast_checked = False
+        raw_key = raw = source_key = source = None
         last_finished = 0.
-        while True:
-            with self._condition:
-                while self._pending is None and not self._closed:
-                    self._condition.wait()
-                if self._closed:
-                    return
-                # Throttle to the preview FPS budget without holding the GUI.
-                quality = self._pending[2]
-                wait = 1./QUALITY[quality][2] - (monotonic()-last_finished)
-                if wait > 0:
-                    self._condition.wait(timeout=wait)
-                    continue
-                frame, settings, quality, generation, viewport = self._pending
-                self._pending = None
-            started = monotonic()
-            try:
-                image = processor.image(frame, settings, quality, viewport)
-                # Keep resolution stable. If CPU time is tight, overwrite the
-                # pending frame instead of progressively degrading sharpness.
-                self._publish(generation, image)
-            except FrameReadError as error:
-                self._publish(generation, None, "Frame read: " + str(error))
-            except Exception as error:
-                self._publish(generation, None, str(error))
-            # Release decoder buffers as soon as conversion ends.
-            del frame
-            # Cap start-to-start cadence, not processing time plus a whole interval.
-            last_finished = started
+        try:
+            while True:
+                with self._condition:
+                    while self._pending is None and not self._closed:
+                        self._condition.wait()
+                    if self._closed:
+                        return
+                    quality = self._pending[2]
+                    draft = self._pending[6]
+                    # Interactive edits have priority. No artificial FPS
+                    # delay between slider changes on the same source frame.
+                    wait = 0. if draft else 1./QUALITY[quality][2] - (monotonic()-last_finished)
+                    if wait > 0:
+                        self._condition.wait(timeout=wait)
+                        continue
+                    frame, settings, quality, generation, viewport, token, draft = self._pending
+                    self._pending = None
+                started = monotonic()
+                try:
+                    new_raw_key = (generation, token)
+                    key = (new_raw_key, quality, tuple(viewport or ()), draft)
+                    if token is None or raw_key != new_raw_key or raw is None:
+                        raw = processor.decode_image(frame)
+                        raw_key = new_raw_key
+                        source_key = None
+                    if source_key != key or source is None:
+                        source = processor.resize_image(raw, quality, viewport, draft)
+                        source_key = key
+                    # No shader compilation, OpenCV import or GPU readback
+                    # before the first live slider image. The full-grade
+                    # worker can use verified acceleration after that.
+                    image = None
+                    complex_grade=any(settings.get(k,0) for k in
+                        ("sharpen","saturation","highlights","brilliance","vignette"))
+                    if not draft and gpu is None and self._surface is not None:
+                        gpu=GPUColour(self._surface)
+                    if not draft and complex_grade and gpu is not None and gpu_verified and not gpu.failed:
+                        image=gpu.render(source,settings,key)
+                        if image is not None:image=blur_image(image,settings.get("blur",0))
+                    if image is None:
+                        self.backend = "Live CPU" if draft else "CPU"
+                        try:
+                            image=processor.grade_image(source,settings,fast)
+                        except Exception:
+                            fast=None
+                            image=processor.grade_image(source,settings)
+                    else:
+                        self.backend="OpenGL GPU"
+                    self._publish(generation,image)
+                    # Lazy acceleration initialization AFTER publishing a
+                    # full-quality image, only when no newer edit is waiting.
+                    with self._condition:
+                        idle=self._pending is None and not self._closed
+                    if not draft and idle and not fast_checked:
+                        fast_checked=True
+                        try:
+                            from engine.export_acceleration import verified_opencv
+                            fast=verified_opencv(processor)
+                        except Exception:
+                            fast=None
+                    # Test shader once on a real complex grade. Keep CPU if
+                    # shader + fresh texture upload/readback is slower.
+                    with self._condition:
+                        idle=self._pending is None and not self._closed
+                    if not draft and idle and complex_grade and gpu is not None and not gpu_verified and not gpu.failed and gpu.supports(source,settings):
+                        no_blur={**settings,"blur":0}
+                        try:
+                            reference=processor.grade_image(source,no_blur,fast)
+                            candidate=gpu.render(source,no_blur,("warmup",key))
+                            if candidate is not None and matches_reference(candidate,reference):
+                                t=monotonic()
+                                candidate=gpu.render(source,no_blur,("fresh",key))
+                                elapsed=monotonic()-t
+                                t=monotonic()
+                                reference=processor.grade_image(source,no_blur,fast)
+                                cpu_elapsed=monotonic()-t
+                                if candidate is not None and matches_reference(candidate,reference) and elapsed<=cpu_elapsed*1.10:
+                                    gpu_verified=True
+                                    print("GPU preview: OpenGL shader active",flush=True)
+                                else:
+                                    gpu.failed=True;gpu.close()
+                            else:
+                                gpu.failed=True;gpu.close()
+                        except Exception:
+                            gpu.failed=True;gpu.close()
+                except FrameReadError as error:
+                    self._publish(generation, None, "Frame read: " + str(error))
+                except Exception as error:
+                    self._publish(generation, None, str(error))
+                del frame
+                last_finished=started
+        finally:
+            if gpu is not None:gpu.close()
+            if self._surface is not None:
+                self._surface.deleteLater()
+                self._surface=None

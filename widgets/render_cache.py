@@ -16,7 +16,13 @@ class RenderCacheController(QObject):
         super().__init__(window)
         self.window=window;self.project=window.project;self.button=button
         self.directory=Path(directory or RENDER_DIR)
-        self.project.setdefault("render_cache_auto",True)
+        # Older releases enabled lossless full-clip renders by default.
+        # Migrate once: existing projects should open in live adjustment
+        # mode too. A later deliberate opt-in remains respected.
+        if not self.project.get("render_cache_live_default_v1"):
+            self.project["render_cache_auto"]=False
+            self.project["render_cache_live_default_v1"]=True
+        self.project.setdefault("render_cache_auto",False)
         self.project["render_cache_profile"]=profile(self.project.get("render_cache_profile"))
         self.project.setdefault("render_cache_limit_gb",4)
         self.manual=[];self.failed={};self.active=None;self.task=None
@@ -30,7 +36,7 @@ class RenderCacheController(QObject):
         self.proc.finished.connect(self._finished)
         self.proc.errorOccurred.connect(self._error)
         self.menu=QMenu(button)
-        self.auto_action=self.menu.addAction("Auto background render")
+        self.auto_action=self.menu.addAction("Auto background render (optional, slow)")
         self.auto_action.setCheckable(True)
         self.auto_action.setChecked(bool(self.project.get("render_cache_auto")))
         self.auto_action.toggled.connect(self.set_auto)
@@ -44,7 +50,7 @@ class RenderCacheController(QObject):
         self.timer=QTimer(self);self.timer.setInterval(650);self.timer.timeout.connect(self.poll);self.timer.start()
         app=QApplication.instance()
         if app is not None:app.installEventFilter(self)
-        self._publish("Checking cache")
+        self._publish("Live adjustments; no pre-render required")
 
     @property
     def current_profile(self):return profile(self.project.get("render_cache_profile"))
@@ -110,6 +116,8 @@ class RenderCacheController(QObject):
         if not value and self.active is not None and not any(uid in self.manual for uid in self._active_ids()):
             self._cancel_current()
         self.note_activity()
+        if not value and self.active is None and not self.manual:
+            self._live_status()
 
     def _active_ids(self):
         if not self.active:return []
@@ -129,7 +137,7 @@ class RenderCacheController(QObject):
         dlg=QDialog(self.window);dlg.setWindowTitle("Adjustment render cache")
         dlg.setMinimumWidth(380)
         body=QVBoxLayout(dlg)
-        desc=QLabel("Cache stores lossless adjusted clip frames. Export reuses it only when the output settings match.")
+        desc=QLabel("Optional export cache. Adjustments are applied live without rendering the full clip. Cache creation is only useful for repeated exports.")
         desc.setWordWrap(True);body.addWidget(desc)
         form=QFormLayout();body.addLayout(form);p=self.current_profile
         def combo(items,selected):
@@ -139,8 +147,8 @@ class RenderCacheController(QObject):
         res=combo([(f"{n}p",n) for n in (480,720,1080,1440,2160)],p["resolution"])
         fps=combo([(f"{n} fps",n) for n in (24,25,30,50,60)],p["fps"])
         hq=QCheckBox("High-quality scaling (Lanczos)");hq.setChecked(p["hq_scale"])
-        optical=combo([("Off",False),("Fast","fast"),("Fastest (540p motion)","fastest"),
-                       ("High quality (slow)","quality")],p["optical"])
+        optical=combo([("Off",False),("Balanced (DIS / FFmpeg)","fast"),("Fastest (low-memory motion)","fastest"),
+                       ("High quality (FFmpeg, slow)","quality")],p["optical"])
         budget=combo([(f"{n} GB",n) for n in (2,4,8,12)],self.limit_gb)
         form.addRow("Resolution",res);form.addRow("Frame rate",fps)
         form.addRow(hq);form.addRow("Optical Flow (60 fps)",optical)
@@ -179,7 +187,8 @@ class RenderCacheController(QObject):
         self.manual.clear()
         self.auto_action.setChecked(False)
         self._cancel_current()
-        self._publish("Auto render off")
+        if self.active is None:self._live_status()
+        else:self._publish("Cancelling background cache")
 
     def _cancel_current(self):
         if self.active is not None and not self.cancelled:
@@ -204,15 +213,18 @@ class RenderCacheController(QObject):
         self.failed.clear();self.last_error="";self.poll()
 
     def _publish(self,state=""):
-        status=f"Cache {self.ready}/{self.eligible}"
+        live=self.active is None and not self.project.get("render_cache_auto") and not self.manual
+        status="Live adjustments" if live else f"Cache {self.ready}/{self.eligible}"
         if self.active:
             status+=f" · {int(self.progress*100)}%"
             if self.process_paused:status+=" paused"
-        elif not self.project.get("render_cache_auto") and not self.manual:status+=" off"
         if self.button.text()!=status:self.button.setText(status)
-        hint=label(self.current_profile)
-        if state:hint+="\n"+state
-        hint+=f"\nCached adjusted clips: {self.ready}/{self.eligible} (limit {self.limit_gb} GB)."
+        if live:
+            hint="Adjustments are live. No full-clip rendering is needed before play or export. Optional export cache is available in this menu."
+        else:
+            hint=label(self.current_profile)
+            if state:hint+="\n"+state
+            hint+=f"\nCached adjusted clips: {self.ready}/{self.eligible} (limit {self.limit_gb} GB)."
         if self.last_error:hint+="\n"+self.last_error
         self.button.setToolTip(hint)
         self.clear_action.setEnabled(self.active is None and not self.exporting)
@@ -221,8 +233,23 @@ class RenderCacheController(QObject):
         if canvas is not None and getattr(canvas,"render_cache_states",None)!=self.states:
             canvas.render_cache_states=dict(self.states);canvas.update()
 
+    def _live_status(self):
+        # Avoid repeated source-file stat/hash/cache scans while editing.
+        # Export independently checks existing valid caches when requested.
+        self.states={}
+        self.ready=self.eligible=self.ready_bytes=0
+        if self.button.text()!="Live adjustments":
+            self._publish("Live adjustments")
+        else:
+            canvas=getattr(getattr(self.window,"timeline",None),"canvas",None)
+            if canvas is not None and getattr(canvas,"render_cache_states",{}):
+                self._publish("Live adjustments")
+
     def poll(self):
         if self.closing:return
+        if self.active is None and not self.manual and not self.project.get("render_cache_auto"):
+            self._live_status()
+            return
         if self._busy():
             self.sync_busy();return
         # Compute current content addresses only while idle. Stale jobs can

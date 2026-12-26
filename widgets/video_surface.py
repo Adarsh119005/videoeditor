@@ -1,6 +1,6 @@
 from time import monotonic
 
-from PySide6.QtCore import Qt, QSizeF, QRectF, Signal
+from PySide6.QtCore import Qt, QSizeF, QRectF, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap, QPainter
 from PySide6.QtMultimedia import QVideoFrame
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QFrame, QGraphicsItem, QGraphicsPixmapItem
@@ -90,6 +90,14 @@ class VideoSurface(QGraphicsView):
         self._metric_frames = 0
         self._metric_rendered = 0
         self._metric_time = monotonic()
+        self._frame_serial = 0
+        self._mapped_key = None
+        self._mapped_frame = None
+        self._interactive_adjustment = False
+        self._adjustment_settle = QTimer(self)
+        self._adjustment_settle.setSingleShot(True)
+        self._adjustment_settle.setInterval(160)
+        self._adjustment_settle.timeout.connect(self._finish_interactive_adjustment)
         self.worker = PreviewFilter(self)
         self.worker.available.connect(self._filter_result, Qt.ConnectionType.QueuedConnection)
         self.video.videoSink().videoFrameChanged.connect(self._new_frame)
@@ -168,6 +176,16 @@ class VideoSurface(QGraphicsView):
             item.setPos(self.settings.get("x", 0)*w/100,
                         self.settings.get("y", 0)*h/100)
 
+    def begin_interactive_adjustment(self):
+        """Only inspector edits request transient low-latency preview."""
+        self._interactive_adjustment=True
+        self._adjustment_settle.start()
+
+    def _finish_interactive_adjustment(self):
+        self._interactive_adjustment=False
+        self._static_request=None
+        self._submit_current()
+
     def apply_settings(self, settings, adjustments=None):
         if settings != self.settings:
             self.settings = settings.copy()
@@ -215,6 +233,7 @@ class VideoSurface(QGraphicsView):
             self._frame_size=(0,0)
         self._last_preview_request = None
         self._static_request = None
+        self._mapped_key = self._mapped_frame = None
         self._waiting_for_frame = expect_new
         self.worker.discard_pending()
         self._reported_error = False
@@ -253,6 +272,7 @@ class VideoSurface(QGraphicsView):
         if self.static_mode or not frame.isValid():
             return
         self._waiting_for_frame = False
+        self._frame_serial += 1
         if self.preroll_active and self._filter_enabled:
             self._enqueue(frame)
         if self.preview_active:
@@ -271,13 +291,13 @@ class VideoSurface(QGraphicsView):
         if not self.static_mode or not self._filter_enabled or not self.preview_active or self._static_source.isNull():
             return
         dims=self._preview_dimensions()
-        key=(dims,self.quality,tuple(sorted(self.adjustments.items())),self._static_source.cacheKey())
+        key=(dims,self.quality,tuple(sorted(self.adjustments.items())),self._static_source.cacheKey(),self._interactive_adjustment)
         if key==self._static_request:
             return
         self._static_request=key
         if self._static_image is None:
             self._static_image=self._static_source.toImage()
-        self.worker.submit(ImageFrame(self._static_image),self.adjustments,self.quality,self.generation,dims)
+        self.worker.submit(ImageFrame(self._static_image),self.adjustments,self.quality,self.generation,dims,token=("still", self._static_source.cacheKey()),draft=self._interactive_adjustment)
 
     def _submit_current(self):
         if self.static_mode:
@@ -299,7 +319,11 @@ class VideoSurface(QGraphicsView):
                 return
             self._last_map = now
             try:
-                frame = MappedFrame(frame)
+                key=(self.generation,self._frame_serial)
+                if self._mapped_key!=key or self._mapped_frame is None:
+                    self._mapped_frame=MappedFrame(frame)
+                    self._mapped_key=key
+                frame=self._mapped_frame
             except Exception as error:
                 self._filter_failed(self.generation, str(error))
                 return
@@ -307,7 +331,7 @@ class VideoSurface(QGraphicsView):
             frame = QVideoFrame(frame)
         dimensions = self._preview_dimensions()
         self._last_preview_request = dimensions
-        self.worker.submit(frame, self.adjustments, self.quality, self.generation, dimensions)
+        self.worker.submit(frame, self.adjustments, self.quality, self.generation, dimensions, token=("video", self._frame_serial),draft=self._interactive_adjustment)
 
     def _filter_result(self):
         result = self.worker.take_result()
@@ -371,6 +395,8 @@ class VideoSurface(QGraphicsView):
         return self._frame_size,incoming,rendered
 
     def shutdown(self):
+        self._adjustment_settle.stop()
+        self._interactive_adjustment=False
         self.preview_active = False
         self.preroll_active = False
         self.invalidate_frames()

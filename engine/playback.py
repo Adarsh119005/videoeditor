@@ -14,6 +14,7 @@ from widgets.video_surface import VideoSurface
 from core.keyframes import evaluate_group
 from core.audio_tracks import set_track
 from core.tracks import main_clip_audio_muted
+from core.audio_mix import preview_gain,main_audio_track
 from engine.proxy import ProxyManager, PreviewMedia, PROFILES, MAX_MERGE_MS
 from engine.audio_device import AudioDeviceRouter
 
@@ -37,6 +38,7 @@ class Slot:
         self.player.setAudioOutput(self.audio)
         self.player.setVideoOutput(self.widget.video)
         self.audio.setVolume(0.7)
+        self.mix_gain=1.0
         # Only the active player may emit sound.
         self.audio.setMuted(True)
         parent.audio_router.register(self.audio)
@@ -92,7 +94,7 @@ class Volume:
     def setVolume(self, v):
         self.master=float(v)
         for s in self.slots:
-            s.audio.setVolume(v)
+            s.audio.setVolume(min(1.,max(0.,v*s.mix_gain)))
 
 
 class Playback(QObject):
@@ -483,13 +485,9 @@ class Playback(QObject):
 
     def apply_audio_volume(self,clip,local_time,slot=None):
         slot=slot or self.active
-        settings=clip.get("audio",{})
         length=max(1,clip_duration(clip))
-        factor=max(0,float(settings.get("volume",100))/100)
-        for key,elapsed in (("fade_in",local_time),("fade_out",length-local_time)):
-            span=float(settings.get(key,0))*1000
-            if span>0: factor*=max(0,min(1,elapsed/span))
-        slot.audio.setVolume(min(1,self.audio.master*factor))
+        slot.mix_gain=preview_gain(clip,main_audio_track(self.project),local_time,length)
+        slot.audio.setVolume(min(1,self.audio.master*slot.mix_gain))
 
     def swap_slots(self):
         old=self.active

@@ -123,6 +123,10 @@ class HomeWindow(QMainWindow):
         self.badass_edit_btn.setObjectName("sidebarButton")
         self.badass_edit_btn.clicked.connect(self.open_badass_edit)
         side_layout.addWidget(self.badass_edit_btn)
+        self.animation_btn = QPushButton("✧   AI Animation")
+        self.animation_btn.setObjectName("sidebarButton")
+        self.animation_btn.clicked.connect(self.open_animation_studio)
+        side_layout.addWidget(self.animation_btn)
 
         side_layout.addStretch()
 
@@ -280,6 +284,12 @@ class HomeWindow(QMainWindow):
     def open_badass_edit(self):
         from widgets.badass_edit_dialog import BadassEditDialog
         BadassEditDialog(self).exec()
+
+    def open_animation_studio(self):
+        from widgets.animation_dialog import AnimationStudioDialog
+        dialog = AnimationStudioDialog(self.manager, self)
+        if dialog.exec() and dialog.project:
+            self.projectOpened.emit(dialog.project)
 
     def show_home(self):
 

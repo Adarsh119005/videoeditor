@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +14,9 @@ import uuid
 
 from PySide6.QtCore import QObject, Signal
 from config import CACHE_DIR
+from core import manual_fx as mfx
+from core.editing import clip_speed,clip_duration
+from core.media import IMAGE_EXT
 
 PROXY_DIR = CACHE_DIR / "preview_proxies_v3"
 PROFILES = {"Low": (640, 360, 30, 28), "Medium": (960, 540, 30, 25),
@@ -42,6 +46,9 @@ class ProxyJob:
     end: int
     quality: str
     key: str
+    clip: dict | None = None
+    previous: tuple | None = None
+    clip_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,8 @@ class PreviewMedia:
     media_out: int
     state: str = "original"  # original, preparing, proxy, failed
     key: str = ""
+    retimed: bool = False
+    manual: bool = False
 
 
 def make_job(path, start, end, quality):
@@ -69,7 +78,70 @@ def make_job(path, start, end, quality):
         return None
 
 
+def make_manual_job(path,start,end,quality,clip,previous=None):
+    if end<=start:return None
+    try:
+        def stamp(p):
+            p=Path(p).resolve();st=p.stat()
+            return str(p),st.st_size,st.st_mtime_ns
+        source=stamp(path)
+        prior=None
+        if previous and mfx.transition(clip)!='none':
+            pp,pi,po=previous
+            prior=(stamp(pp),int(pi),int(po))
+        data=('manualfx-v4',source,int(start),int(end),quality,clip_speed(clip),clip_duration(clip),
+              mfx.signature(clip),prior)
+        key=hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()[:32]
+        # Snapshot only settings needed by the background worker, never the
+        # mutable UI/timeline dictionary.
+        settings={k:clip[k] for k in ('path','media_type','in','out','speed','slow_motion_mode','clip_effect','incoming_transition','transition_ms','effect_strength','transition_strength') if k in clip}
+        return ProxyJob(source[0],int(start),int(end),quality,key,settings,
+                        (prior[0][0],prior[1],prior[2]) if prior else None,str(clip.get('id','')))
+    except (OSError,ValueError,TypeError,KeyError):return None
+
+def _tempo(speed):
+    values=[]
+    while speed<.5:values.append(.5);speed/=.5
+    while speed>2.:values.append(2.);speed/=2.
+    values.append(speed)
+    return ','.join(f'atempo={v:.9g}' for v in values)
+
+def manual_proxy_command(exe,job,output):
+    c=job.clip;speed=clip_speed(c);fps=60;length=clip_duration(c)/1000
+    long,short,_,crf=PROFILES.get(job.quality,PROFILES['High'])
+    mode=mfx.preview_motion(c)
+    # Small preview-only motion fields; export never uses these lossy files.
+    if mode=='clip_flow':
+        cap=480 if job.quality in ('Low','Medium') else 640
+        factor=min(1,cap/long);long,short=round(long*factor/2)*2,round(short*factor/2)*2
+    scale=(f"scale=w='min(iw,if(gte(iw,ih),{long},{short}))':"
+           f"h='min(ih,if(gte(iw,ih),{short},{long}))':"
+           "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear,setsar=1")
+    vf=f'setpts=(PTS-STARTPTS)/{speed:.9g},{scale},format=yuv420p'
+    if mode:vf+=f',tpad=stop_mode=clone:stop_duration=0.3,{mfx.motion_filter(mode,fps,preview=True)}'
+    vf+=f',tpad=stop_mode=clone:stop_duration=0.2,fps={fps},trim=duration={length:.6f},setpts=PTS-STARTPTS'
+    cmd=[exe,'-hide_banner','-loglevel','error','-nostdin','-y','-threads','1',
+         '-filter_threads','1','-filter_complex_threads','1','-ss',f'{job.start/1000:.6f}',
+         '-t',f'{(job.end-job.start)/1000:.6f}','-i',job.source]
+    prior=None
+    if job.previous:
+        pp,pi,po=job.previous
+        if Path(pp).suffix.lower() in IMAGE_EXT:cmd+=['-threads','1','-i',pp]
+        else:cmd+=['-threads','1','-ss',f'{max(pi,po-45)/1000:.6f}','-t','0.12','-i',pp]
+        prior='[1:V:0]'
+    if mfx.has_visual(c):
+        graph=[f'[0:V:0]{vf}[preFX]']
+        graph.extend(mfx.visual_graph('[preFX]','[outFX]',c,prior,prefix='pfx'))
+        cmd+=['-filter_complex',';'.join(graph),'-map','[outFX]']
+    else:cmd+=['-map','0:V:0','-vf',vf]
+    cmd+=['-map','0:a?','-sn','-dn','-map_chapters','-1']
+    if abs(speed-1.)>1e-6:cmd+=['-af',_tempo(speed)+',apad']
+    return cmd+['-t',f'{length:.6f}','-c:v','libx264','-preset','ultrafast','-tune','fastdecode',
+                '-crf',str(crf),'-g','30','-bf','0','-r','60','-pix_fmt','yuv420p','-threads','1',
+                '-c:a','aac','-b:a','96k','-ar','48000','-movflags','+faststart',str(output)]
+
 def proxy_command(exe, job, output):
+    if job.clip is not None:return manual_proxy_command(exe,job,output)
     long, short, fps, crf = PROFILES[job.quality]
     # Fit the orientation; don't enlarge a low-resolution source. Qt plays
     # trimmed proxy time starting at zero, not the original file time.
@@ -103,7 +175,7 @@ def generate_proxy(job, output, cancel):
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               creationflags=flags) as proc:
             # Allow long clips, but never leave hung jobs running forever.
-            deadline = monotonic() + max(180, (job.end-job.start)/1000*10)
+            deadline = monotonic() + max(180, (job.end-job.start)/1000*(25 if job.clip is not None else 10))
             while True:
                 if cancel.is_set() or monotonic() > deadline:
                     proc.kill()
@@ -253,11 +325,31 @@ class ProxyManager(QObject):
             self.request(job, priority)
         return PreviewMedia(str(path),int(media_in),int(media_out),"preparing",job.key)
 
+    def resolve_manual(self,path,media_in,media_out,quality,clip,previous=None,priority=False,request=True):
+        original=PreviewMedia(str(path),int(media_in),int(media_out),manual=True)
+        job=make_manual_job(path,media_in,media_out,quality,clip,previous)
+        if job is None:return original
+        with self._cv:
+            if job.key in self._failed:
+                return PreviewMedia(str(path),int(media_in),int(media_out),'failed',job.key,manual=True)
+        dest=self.directory/(job.key+'.mp4')
+        if self._usable(dest):
+            return PreviewMedia(str(dest),0,clip_duration(clip),'proxy',job.key,retimed=True,manual=True)
+        if request:self.request(job,priority)
+        return PreviewMedia(str(path),int(media_in),int(media_out),'preparing',job.key,manual=True)
+
     def request(self, job, priority=False):
         with self._cv:
             if self._closed or job.key in self._failed:
                 return
-            if self._current and self._current.key == job.key:
+            if priority and job.clip_id:
+                # Cancel obsolete previews of the same edited clip.
+                self._queue=OrderedDict((k,j) for k,j in self._queue.items()
+                                        if j.clip_id!=job.clip_id or k==job.key)
+                if self._current and self._current.key!=job.key and self._cancel and (
+                        self._current.clip_id==job.clip_id or self._current.clip is None):
+                    self._cancel.set()
+            if self._current and self._current.key == job.key and not (self._cancel and self._cancel.is_set()):
                 return
             if job.key in self._queue:
                 if priority:

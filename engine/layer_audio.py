@@ -32,6 +32,8 @@ class AudioSlot:
     def __init__(self, owner, path):
         self.path = path
         self.player = QMediaPlayer(owner)
+        if hasattr(self.player,"setPitchCompensation"):
+            self.player.setPitchCompensation(True)
         self.output = QAudioOutput(owner)
         self.output.setVolume(0.7)
         self.output.setMuted(True)

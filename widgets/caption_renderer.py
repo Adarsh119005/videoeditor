@@ -11,7 +11,7 @@ from PySide6.QtGui import (
 
 from PySide6.QtWidgets import QGraphicsItem
 
-from core.tracks import active_items
+from core.tracks import active_items, ensure_tracks
 from widgets.outlined_item import OutlinedPathItem
 from core.text_styles import font_revision
 
@@ -38,7 +38,7 @@ class CaptionRenderer:
         self.metrics.pop(item_id, None)
         self.visual.pop(item_id, None)
 
-    def update(self, project, time, active=None):
+    def update(self, project, time, active=None, order=None):
 
         captions = [
             item
@@ -57,11 +57,13 @@ class CaptionRenderer:
 
                 self.remove_caption(item_id)
 
+        if order is None:
+            tracks=ensure_tracks(project)
+            order={tr["id"]:len(tracks)-i for i,tr in enumerate(tracks)}
         for caption in captions:
+            self.draw_caption(caption,time,100+order.get(caption.get("track"),0))
 
-            self.draw_caption(caption, time)
-
-    def draw_caption(self, caption, time):
+    def draw_caption(self, caption, time, z=100):
 
         item_id = caption["id"]
 
@@ -131,7 +133,7 @@ class CaptionRenderer:
 
                 graphics.setPen(pen)
 
-                graphics.setZValue(1000)
+                graphics.setZValue(z)
 
                 graphics.setTransformOriginPoint(
                     graphics.boundingRect().center()
@@ -252,7 +254,7 @@ class CaptionRenderer:
             pos_x, pos_y = word_x - center.x(), center_y - center.y()
             opacity = style.get("opacity", 100) / 100
             rotation = style.get("rotation", 0)
-            state = (visible, color, word_scale, opacity, pos_x, pos_y, rotation, animation)
+            state = (visible, color, word_scale, opacity, pos_x, pos_y, rotation, animation, z)
             if self.visual[item_id].get(index) != state:
                 graphics.setVisible(visible)
                 graphics.setBrush(QColor(color))
@@ -260,6 +262,7 @@ class CaptionRenderer:
                 graphics.setOpacity(opacity)
                 graphics.setPos(pos_x, pos_y)
                 graphics.setRotation(rotation)
+                graphics.setZValue(z)
                 if hasattr(self.surface, "set_preview_quality"):
                     graphics.setCacheMode(QGraphicsItem.CacheMode.NoCache if animation == "pop"
                                           else QGraphicsItem.CacheMode.DeviceCoordinateCache)

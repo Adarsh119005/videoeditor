@@ -65,3 +65,20 @@ def trim_overlay_keyframes(item, offset, length):
         frames[:] = [{"time": 0, "value": left}] + kept
         if length > 1:
             frames.append({"time": length-1, "value": right})
+
+
+def timing_clip(item):
+    """Adapt a floating video to the common main-clip source timing API."""
+    from core.editing import clip_speed
+    start = int(item.get("source_in",0))
+    return {**item, "in":start, "out":start+max(1,round(item["duration"]*clip_speed(item))),
+            "incoming_transition":"none"}
+
+
+def overlay_adjustments(item, time):
+    """Preserve a moved main clip's grading, including animated settings."""
+    from core.keyframes import evaluate_group
+    local = max(0,min(item["duration"]-1,time-item["start"]))
+    settings = evaluate_group(item,"adjustments",local)
+    settings["blur"] = max(settings.get("blur",0),overlay_style(item,time).get("blur",0))
+    return {key:value for key,value in settings.items() if value}

@@ -9,6 +9,7 @@ from core.editing import duration,main_duration,clip_duration,clip_speed
 from core.media import media_kind,IMAGE_EXT
 from core.tracks import main_clip_audio_muted
 from core.audio_mix import clip_gain,fade_lengths,main_audio_track
+from core import manual_fx as mfx
 
 IMAGES=IMAGE_EXT
 SIZES={'16:9':(1920,1080),'9:16':(1080,1920),'1:1':(1080,1080),'4:3':(1440,1080),'3:4':(1080,1440),'4:5':(1080,1350),'21:9':(2520,1080)}
@@ -82,6 +83,9 @@ def validate(project,video=True):
         if kind=='overlay' and video:
             if media_kind(i) not in ('video','image'):raise ValueError('Invalid overlay media.')
             if media_kind(i)=='image':resolved_overlay(i,strict=True)
+            elif i.get('bg_removal'):
+                from core.overlays import timing_clip
+                resolved_clip(timing_clip(i),strict=True)
             if not Path(i.get('path','')).is_file():raise ValueError('Overlay source is missing: '+i.get('name',''))
         if kind=='audio' and not i.get('muted') and not Path(i.get('path','')).is_file():raise ValueError('Audio source is missing: '+i.get('name',''))
         if i['duration']<=0 or i['start']<0:raise ValueError('Invalid layer timing.')
@@ -111,14 +115,20 @@ def video_chain(video,w,h,fps,speed,optical,source_length,image=False,scaler='bi
     except (ValueError,ZeroDivisionError):source_fps=0
     # Retiming precedes CFR sampling/interpolation, including slow motion.
     chain=f'setpts=(PTS-STARTPTS)/{speed:.8g}'
-    if optical and fps==60 and not image and 0<source_fps*speed<59.9 and source_length*source_fps>=3:
+    local=optical in ('blend','clip_flow')
+    if optical and (local or fps==60) and not image and 0<source_fps*speed<fps-.1 and source_length*source_fps>=3:
         ww,hh=w,h
         if optical=='fastest':
             factor=min(1,540/min(w,h));ww,hh=max(2,int(w*factor)//2*2),max(2,int(h*factor)//2*2)
-        # Minterpolate needs multiple frames and reasonable spatial dimensions.
+        elif optical=='clip_flow':
+            factor=min(1,960/max(w,h));ww,hh=max(32,int(w*factor)//2*2),max(32,int(h*factor)//2*2)
+        # Native-size original frames outside this slowed clip are untouched.
         if min(int(video.get('width',0)),int(video.get('height',0)),ww,hh)>=32:
-            work=(f"scale=w='min(iw,{ww})':h='min(ih,{hh})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuv420p")
-            chain+=f',{work},tpad=stop_mode=clone:stop_duration=0.25,{motion_filter(optical)}'
+            if optical!='blend':
+                work=(f"scale=w='min(iw,{ww})':h='min(ih,{hh})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuv420p")
+                chain+=','+work
+            else:chain+=',format=yuv420p'
+            chain+=f',tpad=stop_mode=clone:stop_duration=0.3,{mfx.motion_filter(optical,fps) if local else motion_filter(optical)}'
     return chain+f',tpad=stop_mode=clone:stop_duration=0.1,fps={fps}'
 
 def native_pan_zoom(item):
@@ -239,7 +249,7 @@ def build_audio_command(project,output,ffmpeg,ffprobe,options=None):
     return g.end()+['-map','[a]','-vn','-t',str(total),'-ar','48000','-ac','2']+enc+['-progress','pipe:1','-nostats',str(output)]
 
 def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,composite=False,
-                  encoder=None,native_grades=None,native_transforms=None,video_only=False,graphics_manifest=None,duration_override_ms=None):
+                  encoder=None,native_grades=None,native_transforms=None,video_only=False,graphics_manifest=None,duration_override_ms=None,previous_clip_context=None):
     validate(project,video=True)
     o=normalized_options(options);w,h=output_size(project,o);fps=o['fps'];total=(duration_ms(project) if duration_override_ms is None else duration_override_ms)/1000
     g=Graph(ffmpeg,ffprobe,fps,total);vlabels=[];start=0
@@ -268,6 +278,8 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
             path,mi,mo=resolved_clip(c,strict=True)
             length=clip_duration(c)/1000;source_length=(mo-mi)/1000;speed=clip_speed(c)
             image=Path(path).suffix.lower() in IMAGES
+            clip_optical=mfx.effective_motion(c,optical)
+            previous=project['clips'][j-1] if j else previous_clip_context
             st=g.streams(path)
             video=next((s for s in st if s['codec_type']=='video' and not s.get('disposition',{}).get('attached_pic')),None)
             if not video:raise ValueError('No video stream: '+path)
@@ -277,10 +289,10 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
                 vw,vh=int(video["width"]),int(video["height"])
                 factor=min(1,rw/vw,rh/vh)
                 dw,dh=max(2,round(vw*factor/2)*2),max(2,round(vh*factor/2)*2)
-                chain=video_chain(video,dw,dh,fps,speed,optical,source_length,image,scaler)
+                chain=video_chain(video,dw,dh,fps,speed,clip_optical,source_length,image,scaler)
                 scale=f'scale={dw}:{dh}:flags={scaler},setsar=1'
                 grade=native_grades[j]
-                if not optical and chain.endswith(f",fps={fps}"):
+                if not clip_optical and chain.endswith(f",fps={fps}"):
                     chain=chain.rsplit(",",1)[0]+","+scale+(","+grade if grade else "")+f",fps={fps}"
                 else:
                     chain+=","+scale+(","+grade if grade else "")
@@ -303,14 +315,26 @@ def build_command(project,output,ffmpeg,ffprobe,optical=False,options=None,compo
                 chain+=f',format={rgb_format},tpad=stop_mode=clone:stop_duration=0.2'
                 segment_fit='setsar=1'
             else:
-                chain=video_chain(video,w,h,fps,speed,optical,source_length,image,scaler)
+                chain=video_chain(video,w,h,fps,speed,clip_optical,source_length,image,scaler)
                 segment_fit=fit
                 source_label=f'[{idx}:{video["index"]}]'
             label=f'v{j}'
             # Each segment gets exactly its allotted CFR interval. Extend a short
             # decoder tail rather than create black flashes at transitions.
             segment_format=rgb_format if native_grades is not None else 'yuv420p'
-            g.filters.append(f'{source_label}{chain},{segment_fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format={segment_format}[{label}]')
+            formatted=f'{source_label}{chain},{segment_fit},tpad=stop_mode=clone:stop_duration={length},trim=duration={length},setpts=PTS-STARTPTS,format={segment_format}'
+            if not image and mfx.has_visual(c):
+                prev_label=None
+                if previous is not None and mfx.transition(c)!='none':
+                    pp,pi,po=resolved_clip(previous,strict=True)
+                    still=media_kind(previous)=='image'
+                    anchor=max(pi,po-45)
+                    pn=g.input(pp,0 if still else anchor/1000,.12,still)
+                    prev_label=f'[{pn}:V:0]'
+                g.filters.append(formatted+f'[preFX{j}]')
+                g.filters.extend(mfx.visual_graph(f'[preFX{j}]',f'[postFX{j}]',c,prev_label,prefix=f'fx{j}'))
+                g.filters.append(f'[postFX{j}]format={segment_format}[{label}]')
+            else:g.filters.append(formatted+f'[{label}]')
             vlabels.append(f'[{label}]')
             if not video_only and media_kind(c)!='image' and not main_clip_audio_muted(project,c):
                 same=path==c['path'] and mi==c['in']

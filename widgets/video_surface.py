@@ -82,7 +82,7 @@ class VideoSurface(QGraphicsView):
         self.generation = 0
         self._filter_enabled = False
         self._reported_error = False
-        self._map_on_gui = False
+        self._map_on_gui = True
         self._last_map = 0.
         self._waiting_for_frame = False
         self._last_preview_request = None
@@ -310,9 +310,8 @@ class VideoSurface(QGraphicsView):
             self._enqueue(frame, force=True)
 
     def _enqueue(self, frame, force=False):
-        # Some Windows hardware decoders require their frame readback on
-        # the Qt thread. Only use that fallback after a read error; filter
-        # computation still runs in the background.
+        # Decoder surfaces must not outlive native media buffers.
+        # Snapshot the frame on Qt's GUI thread; grading stays off-thread.
         if self._map_on_gui:
             now = monotonic()
             if not force and now - self._last_map < 1./QUALITY[self.quality][2]:

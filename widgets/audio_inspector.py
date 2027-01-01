@@ -2,6 +2,7 @@ from PySide6.QtCore import Signal, Qt
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,
                               QSlider,QSpinBox,QDoubleSpinBox,QCheckBox,QComboBox)
 from core.audio_mix import audio_settings,track_volume
+from core.editing import clip_speed
 from core.audio_tracks import list_tracks
 
 from widgets.batch_controls import (MixedNumber, selection_targets, before_edit,
@@ -9,6 +10,7 @@ from widgets.batch_controls import (MixedNumber, selection_targets, before_edit,
 
 class AudioInspector(QWidget):
     changed=Signal()
+    speedChanged=Signal()
     def __init__(self,parent=None):
         super().__init__(parent);self.item=None;self.items=[];self.target_provider=None;self.before_change=None;self.loading=False;self.track_provider=None
         box=QVBoxLayout(self);title=QLabel("AUDIO SETTINGS")
@@ -35,6 +37,10 @@ class AudioInspector(QWidget):
             spin.setRange(0,60);spin.setSingleStep(.1);spin.setSuffix(" s")
             self.fade_bindings[key]=MixedNumber(spin,lambda v,k=key:self.set_value(k,v))
             row.addWidget(spin);box.addLayout(row);self.fades[key]=spin
+        row=QHBoxLayout();row.addWidget(QLabel("Speed"))
+        self.speed=QDoubleSpinBox();self.speed.setRange(.25,4.);self.speed.setDecimals(2);self.speed.setSingleStep(.01);self.speed.setSuffix("x");self.speed.setKeyboardTracking(False)
+        self.speed_binding=MixedNumber(self.speed,self.set_speed);row.addWidget(self.speed);box.addLayout(row)
+        self.speed.setToolTip("Retimes the selected audio clip; pitch is preserved on export. The timeline length changes automatically.")
         self.mute=QCheckBox("Mute clip");self.mute.stateChanged.connect(self.mute_changed);box.addWidget(self.mute)
         box.addStretch()
     def targets(self):
@@ -63,6 +69,7 @@ class AudioInspector(QWidget):
         count=len(self.items)
         self.name.setText(f"{count} audio clips selected" if count>1 else item.get("name","Audio"))
         self.volume_binding.load([round(audio_settings(i)["volume"]) for i in self.items])
+        self.speed_binding.load([clip_speed(i) for i in self.items])
         tracks=self.selected_tracks(self.items)
         self.track_label.setText("Track volume" if len(tracks)<=1 else f"{len(tracks)} track volumes")
         self.track_slider.setEnabled(bool(tracks));self.track_value.setEnabled(bool(tracks))
@@ -100,3 +107,17 @@ class AudioInspector(QWidget):
                 # Migrate legacy settings without resetting another slider.
                 item["audio"]={**audio_settings(item),key:value}
         self.changed.emit()
+
+    def set_speed(self,value):
+        targets=self.targets()
+        if self.loading or not targets:return
+        speed=max(.25,min(4.,float(value)))
+        if all(abs(clip_speed(i)-speed)<1e-6 for i in targets):return
+        before_edit(self,"speed",targets)
+        for item in targets:
+            # Keep the same trimmed source interval instead of changing the
+            # amount of audio played when the timeline duration changes.
+            source_span=max(1,round(item["duration"]*clip_speed(item)))
+            item["speed"]=speed
+            item["duration"]=max(1,round(source_span/speed))
+        self.speedChanged.emit()

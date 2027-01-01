@@ -13,12 +13,13 @@ import shutil
 
 from config import CACHE_DIR
 from core.editing import clip_duration,clip_speed
+from core import manual_fx as mfx
 from core.media import media_kind
 from core.keyframes import constant_group
 from core.background import resolved_clip
 from engine.export_video import graphics_size,normalized_options,RESOLUTIONS,FPS_OPTIONS
 
-CACHE_VERSION=2
+CACHE_VERSION=3
 RENDER_DIR=CACHE_DIR/"adjustment_renders_v1"
 MAX_CACHE_BYTES=4*1024**3
 MIN_FREE_BYTES=1024**3
@@ -54,7 +55,8 @@ def label(p):
 
 
 def adjusted_clip(clip):
-    if media_kind(clip)!="video":return False
+    if media_kind(clip)!="video" or mfx.has_visual(clip):return False
+    if mfx.preview_motion(clip):return True
     static=constant_group(clip,"adjustments")
     if static is not None:return any(static.values())
     if any(clip.get("adjustments",{}).values()):return True
@@ -125,11 +127,11 @@ def make_spec(project,clip,start,p):
         # canvas; share only when dimensions and all other settings match.
         canonical={**p,"resolution":1080} if p["resolution"]>1080 and not p["optical"] and canvas==graphics_size(project,{**p,"resolution":1080}) else p
         flow_backend = "ffmpeg"
-        if p["optical"] in ("fast","fastest") and p["resolution"]<=1080:
+        if mfx.effective_motion(clip,p["optical"]) in ("fast","fastest") and p["resolution"]<=1080:
             from engine.optical_flow import backend
             if backend() is not None:flow_backend="dis"
         payload={"version":CACHE_VERSION,"flow_backend":flow_backend,"source":source,
-                 "trim":[int(mi),int(mo)],"speed":clip_speed(clip),
+                 "trim":[int(mi),int(mo)],"speed":clip_speed(clip),"motion":mfx.signature(clip)[:2],
                  "length":length,"phase":first*1000-int(start)*fps,"frames":frames,
                  "canvas":canvas,"profile":canonical,"adjustments":adjustments,
                  "keyframes":keyed}

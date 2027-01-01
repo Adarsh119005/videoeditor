@@ -45,8 +45,8 @@ class OverlayInspector(QWidget):
         self.layout.addWidget(self.name)
 
         self.add_slider("Scale", "scale", 1, 500, 50)
-        self.add_slider("Position X", "x", -100, 100, 0)
-        self.add_slider("Position Y", "y", -100, 100, 0)
+        self.add_slider("Position X", "x", -200, 200, 0)
+        self.add_slider("Position Y", "y", -200, 200, 0)
         self.add_slider("Rotation", "rotation", -180, 180, 0)
         self.add_slider("Opacity", "opacity", 0, 100, 100)
         self.add_slider("Blur", "blur", 0, 100, 0)

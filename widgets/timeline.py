@@ -26,6 +26,8 @@ from PySide6.QtGui import (
 from core.editing import duration,clip_duration,clip_speed
 from widgets.timeline_media import TimelineMedia, WAVE_BIN_MS, WAVE_CHUNK_MS
 from core.media import media_kind
+from core.edit_tools import all_beats, beat_times
+from core import manual_fx as mfx
 from core.keyframes import keyframe_times
 from core.tracks import (
     ensure_tracks,
@@ -51,6 +53,8 @@ class Canvas(QWidget):
     layerSelected = Signal(str)
     layerEdited = Signal(object)
     trackMuteRequested = Signal(str)
+    visualMoveRequested = Signal(object)
+    visualTrackMoved = Signal(object)
 
     def __init__(self, project):
 
@@ -246,6 +250,24 @@ class Canvas(QWidget):
                      if e[4] == self.drag[1] and
                      (isinstance(e[4], int) == (self.drag[0] == "move"))), None)
 
+    def visual_drop(self, entry, pos):
+        """Return an explicit insertion target for a vertical visual move."""
+        item,start,end,row,ident=entry
+        tracks=self.tracks()
+        if tracks[row]["type"] not in ("video","text","overlay"):
+            return None
+        y=pos.y()
+        if y < RULER_HEIGHT:
+            return (None,True,0)
+        main_row=next(i for i,tr in enumerate(tracks) if tr["type"]=="video")
+        target_row=int((y-RULER_HEIGHT)//TRACK_HEIGHT)
+        if not 0<=target_row<main_row or target_row==row:
+            return None
+        target=tracks[target_row]
+        # Moving up places the clip ABOVE the target, moving down BELOW it.
+        before=target_row<row
+        return (target["id"],before,target_row)
+
     def draw_drag(self, p, visible_rect):
         if not self.drag or self.drag[0] == "seek":
             return
@@ -260,7 +282,15 @@ class Canvas(QWidget):
         kind = self.tracks()[row]["type"]
         # Highlight the actual drop target. The main track still uses the
         # original ripple/insert model; layers retain their free-time moves.
-        if isinstance(ident, int):
+        visual=self.visual_drop(entry,self.drag_pos)
+        target_y=None
+        if visual:
+            target_id,before,target_row=visual
+            marker=max(0,start+round((self.drag_pos.x()-self.drag_origin.x())*1000/self.pps))
+            target_y=self.track_y(target_row)+(0 if before else TRACK_HEIGHT-4)
+            p.setPen(QPen(QColor("#EBC451"),3))
+            p.drawLine(HEADER_WIDTH,int(target_y),max(HEADER_WIDTH+1,int(visible_rect.right())),int(target_y))
+        elif isinstance(ident, int):
             t = self.time_at(self.drag_pos.x())
             marker = self.total_duration()
             main_end = 0
@@ -273,7 +303,7 @@ class Canvas(QWidget):
                 marker = main_end
         else:
             marker = max(0, start + round((self.drag_pos.x()-self.drag_origin.x())*1000/self.pps))
-        y = self.track_y(row)
+        y = self.track_y(visual[2] if visual else row)
         mx = int(self.x(marker))
         p.setPen(QPen(QColor("#EBC451"), 3))
         p.drawLine(mx, y+1, mx, y+TRACK_HEIGHT-8)
@@ -331,6 +361,12 @@ class Canvas(QWidget):
             )
 
             p.drawLine(x, 19, x, 27)
+        # Explicit, source-linked music markers, scoped to visible time.
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor("#73D9CE"))
+        for t in all_beats(self.project,self.time_at(r.left())-100,self.time_at(r.right())+100):
+            x=self.x(t)
+            if x<HEADER_WIDTH:continue
+            p.drawPolygon(QPolygonF([QPointF(x-4,24),QPointF(x+4,24),QPointF(x,31)]))
 
     def draw_track(self, p, track, y):
         p.fillRect(QRectF(0, y, self.width(), TRACK_HEIGHT - 6), QColor("#202020"))
@@ -455,6 +491,13 @@ class Canvas(QWidget):
                 self.draw_filmstrip(p,body,visible,clip,start,end,kind,ghost)
             else:
                 self.draw_waveform(p,body,visible,clip,start,end,muted)
+                p.setPen(QPen(QColor("#75E1D1"),1))
+                for t in beat_times(clip,self.time_at(visible.left())-100,self.time_at(visible.right())+100):
+                    bx=rect.left()+(t-start)*self.pps/1000
+                    p.drawLine(QPointF(bx,body.top()),QPointF(bx,body.bottom()))
+                    p.setBrush(QColor("#75E1D1"))
+                    p.drawPolygon(QPolygonF([QPointF(bx-3,body.top()),QPointF(bx+3,body.top()),QPointF(bx,body.top()+5)]))
+
             if muted and media:
                 # Muting affects sound, not the displayed video or pictures.
                 p.fillRect(body,QColor(0,0,0,38))
@@ -483,6 +526,12 @@ class Canvas(QWidget):
                                QColor("#EBC451"))
                 elif kind_state=="failed":
                     p.fillRect(strip,QColor("#B16A63"))
+        if kind=="video" and not ghost:
+            if mfx.effect(clip)!="none":
+                p.fillRect(QRectF(inner.left(),inner.top()+TITLE_HEIGHT,inner.width(),2),QColor("#79c8be"))
+            if start>0 and mfx.transition(clip)!="none":
+                tw=min(inner.width(),max(3,self.pps*mfx.duration_seconds(clip)))
+                p.fillRect(QRectF(inner.left(),inner.top()+TITLE_HEIGHT,tw,7),QColor("#cb9ee9"))
         # Keep keyframe diamonds readable against the thumbnail/waveform.
         if not ghost:
             p.setPen(QPen(QColor("#171717"),1));p.setBrush(QColor("#EBC451"))
@@ -550,7 +599,11 @@ class Canvas(QWidget):
         if y < RULER_HEIGHT:
             self.marquee = None
             self.drag = ("seek",)
-            self.seekRequested.emit(self.time_at(x))
+            t=self.time_at(x)
+            tolerance=max(1,round(6*1000/self.pps))
+            beats=all_beats(self.project,t-tolerance,t+tolerance+1)
+            if beats:t=min(beats,key=lambda b:abs(b-t))
+            self.seekRequested.emit(t)
             return
         mods = event.modifiers()
         entries = list(self.entries())
@@ -690,6 +743,8 @@ class Canvas(QWidget):
         d = self.drag
         if d and d[0] != "seek":
             d = (*d[:3], event.position().x())
+        origin=self.drag_origin
+        moving=self.moving_entry()
         self.drag = None
         self.drag_pos = None
         self.drag_origin = None
@@ -700,6 +755,17 @@ class Canvas(QWidget):
         if not d or d[0] == "seek":
             return
 
+        if d[0] in ("move","layer_move") and origin is not None:
+            # A purely vertical drag is a real move even if x did not change.
+            entry=moving or next((e for e in self.entries() if e[4]==d[1]),None)
+            if entry and abs(event.position().y()-origin.y())>=8:
+                target=self.visual_drop(entry,event.position())
+                if target:
+                    start=max(0,entry[1]+round((d[3]-d[2])*1000/self.pps))
+                    self.visualMoveRequested.emit((entry[0]["id"],start,target[0],target[1]))
+                    return
+                if self.tracks()[entry[3]]["type"] in ("text","overlay") and self.track_at(event.position().y()) is not self.tracks()[entry[3]]:
+                    return
         if abs(d[3] - d[2]) < 4:
             return
 
@@ -781,7 +847,9 @@ class TrackHeader(QWidget):
         super().__init__(timeline.viewport())
         self.timeline = timeline
         self.buttons = {}
+        self.drag_track=None
         self.setAutoFillBackground(False)
+        self.setToolTip("Drag a text or overlay track label up/down to reorder its entire layer.")
 
     def sync(self):
         tracks = self.timeline.canvas.tracks()
@@ -825,7 +893,25 @@ class TrackHeader(QWidget):
         p.setPen(QColor("#404040"));p.drawLine(HEADER_WIDTH-1,0,HEADER_WIDTH-1,self.height())
 
     def mousePressEvent(self,event):
-        # Header labels deliberately never seek or change selected clips.
+        if event.button()==Qt.LeftButton:
+            y=event.position().y()+self.timeline.verticalScrollBar().value()
+            tr=self.timeline.canvas.track_at(y)
+            if tr and tr.get("type") in ("text","overlay"):
+                self.drag_track=(tr["id"],y)
+                self.setCursor(Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseReleaseEvent(self,event):
+        drag,self.drag_track=self.drag_track,None
+        self.unsetCursor()
+        if drag:
+            y=event.position().y()+self.timeline.verticalScrollBar().value()
+            target=self.timeline.canvas.track_at(y)
+            if abs(y-drag[1])>=8:
+                if y<RULER_HEIGHT:
+                    self.timeline.canvas.visualTrackMoved.emit((drag[0],None,True))
+                elif target and target.get("type") in ("text","overlay") and target["id"]!=drag[0]:
+                    self.timeline.canvas.visualTrackMoved.emit((drag[0],target["id"],y<drag[1]))
         event.accept()
 
 
@@ -883,6 +969,8 @@ class Timeline(QScrollArea):
         self.layerSelected = self.canvas.layerSelected
 
         self.layerEdited = self.canvas.layerEdited
+        self.visualMoveRequested = self.canvas.visualMoveRequested
+        self.visualTrackMoved = self.canvas.visualTrackMoved
 
         self.refresh()
 

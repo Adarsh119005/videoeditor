@@ -100,7 +100,7 @@ class ExportDialog(QDialog):
         self.format=self.combo([("MP4","mp4"),("MOV","mov"),("MKV","mkv")],"mp4");vf.addRow("Container",self.format)
         self.fps=self.combo([(str(x)+" fps",x) for x in FPS_OPTIONS],self.cache_profile["fps"]);vf.addRow("Frame rate",self.fps)
         self.hq_scale=QCheckBox("High-quality scaling (Lanczos)");self.hq_scale.setChecked(self.cache_profile["hq_scale"]);vf.addRow(self.hq_scale)
-        self.optical=QCheckBox("Optical Flow (60 fps)");self.optical.setChecked(bool(self.cache_profile["optical"]));vf.addRow(self.optical)
+        self.optical=QCheckBox("Global Optical Flow fallback (60 fps)");self.optical.setChecked(bool(self.cache_profile["optical"]));self.optical.setToolTip("Optional legacy global interpolation. A clip-specific Speed tab choice overrides this; per-clip modes work even when this is unchecked.");vf.addRow(self.optical)
         self.flow_quality=self.combo([("Balanced (DIS / FFmpeg)","fast"),("Fastest (low-memory motion)","fastest"),("High quality (FFmpeg, slow)","quality")],self.cache_profile["optical"] or "fast")
         self.flow_quality.setToolTip("Fastest: low-resolution motion for weaker PCs; original decoded frames are retained. Balanced: higher-resolution motion and detail. DIS uses OpenCV for eligible exports up to 1080p; FFmpeg is the fallback and handles higher resolutions. High quality uses slower FFmpeg interpolation. Optical Flow only affects eligible videos at 60 fps.")
         vf.addRow("Motion quality",self.flow_quality)

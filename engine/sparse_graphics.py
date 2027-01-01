@@ -97,7 +97,7 @@ def prepare(job,visual,options,folder):
         overlays=[{**item,"media_type":"image"} for k,item in visual if k=="overlay" and item["start"]<=t<item["start"]+item["duration"]]
         image_renderer.update(project,t,active=overlays,order=order)
         text_renderer.update(project,t,active=texts,order=order)
-        caption_renderer.update(project,t,active=texts)
+        caption_renderer.update(project,t,active=texts,order=order)
         if not texts and not overlays and blank:
             files.append((frame,blank));continue
         canvas.fill(Qt.GlobalColor.transparent)

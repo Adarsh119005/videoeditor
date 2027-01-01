@@ -44,6 +44,7 @@ def split(project,t):
     cut=c['in']+round((t-start)*clip_speed(c))
     if min(cut-c['in'],c['out']-cut)<100:return False
     right=dict(deepcopy(c),id=uuid.uuid4().hex,**{'in':cut})
+    right.pop('incoming_transition',None)
     c['out']=cut
     project['clips'].insert(i+1,right)
     return True

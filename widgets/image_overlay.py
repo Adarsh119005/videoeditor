@@ -2,7 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QGraphicsPixmapItem
 
-from core.overlays import active_overlays, overlay_style
+from core.overlays import active_overlays, overlay_style, overlay_adjustments
 from widgets.media_blur import blur_image, strength
 from core.background import resolved_overlay
 from core.tracks import ensure_tracks
@@ -16,6 +16,7 @@ class ImageOverlay:
         self.video_provider=video_provider
         self.render_size=render_size
         self.blurred={}
+        self.colour_processor=None
         self.scene = surface.scene_obj
 
         self.items = {}
@@ -73,21 +74,27 @@ class ImageOverlay:
                             if old not in active_paths:self.cache.pop(old,None)
                 pixmap=self.cache[path]
 
-            amount=strength(style.get("blur",0))
-            if amount:
+            settings=overlay_adjustments(item,time)
+            if settings:
                 # Preview-sized work stays small; export uses the actual
                 # output canvas (not the preview's logical coordinates).
                 rw,rh=self.render_size or (width,height)
                 zoom=max(.01,float(style.get("scale",50))/100)
                 target=(max(1,round(rw*zoom)),max(1,round(rh*zoom)))
                 # Keep blur footprint proportional to displayed source.
-                key=(path,pixmap.cacheKey(),amount,target)
+                key=(path,pixmap.cacheKey(),tuple(sorted(settings.items())),target)
                 cached=self.blurred.get(item_id)
                 if cached is None or cached[0]!=key:
                     im=pixmap.toImage()
                     if im.width()>target[0] or im.height()>target[1]:
                         im=im.scaled(*target,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
-                    processed=QPixmap.fromImage(blur_image(im,amount))
+                    if any(value for key,value in settings.items() if key!="blur"):
+                        if self.colour_processor is None:
+                            from widgets.preview_filter import ColourProcessor
+                            self.colour_processor=ColourProcessor()
+                        processed=QPixmap.fromImage(self.colour_processor.grade_image(im,settings))
+                    else:
+                        processed=QPixmap.fromImage(blur_image(im,settings.get("blur",0)))
                     self.blurred[item_id]=(key,processed)
                 pixmap=self.blurred[item_id][1]
             else:

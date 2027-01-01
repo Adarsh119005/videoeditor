@@ -6,6 +6,8 @@ from engine.export_video import (build_command,build_audio_command,duration_ms,l
                                  overlay_size,graphics_size,normalized_options,probe,video_chain,needs_composite,native_pan_zoom)
 
 from core.editing import clip_duration,clip_speed
+from core import manual_fx as mfx
+from core.overlays import timing_clip
 from core.background import resolved_clip
 from core.keyframes import evaluate_group,constant_group
 from core.media import IMAGE_EXT,media_kind
@@ -41,7 +43,7 @@ def read_exact(stream,size):
 
 class FrameReader:
     """One streaming decoder per active clip; no full video frame cache."""
-    def __init__(self,job,item,t,fps,canvas,main=False,acceleration=None):
+    def __init__(self,job,item,t,fps,canvas,main=False,acceleration=None,previous=None):
         from fractions import Fraction
         speed=clip_speed(item)
         if main:
@@ -49,7 +51,8 @@ class FrameReader:
             source_in=mi;source_length=mo-mi
             remaining=max(.001,(item['duration']-(t-item['start']))/1000)
         else:
-            path=item['path'];source_in=item.get('source_in',0);source_length=item['duration']*speed
+            path,mi,mo=resolved_clip(timing_clip(item),strict=True)
+            source_in=mi;source_length=mo-mi
             remaining=max(.001,(item['start']+item['duration']-t)/1000)
         offset=max(0,t-item['start'])*speed
         st=probe(path,job['ffprobe'])
@@ -72,8 +75,10 @@ class FrameReader:
         pix_fmt=str(v.get("pix_fmt",""))
         self.opaque=bool(pix_fmt) and not any(x in pix_fmt for x in ("rgba","bgra","argb","abgr","yuva","gbrap","pal","ya8","ya16","ayuv"))
         # Do not discard alpha from transparent overlay video via interpolation.
-        optical=job.get('optical') if main and self.opaque else False
-        cv=(flow_backend() if not job.get("_disable_dis") and int(job.get("options",{}).get("resolution",1080))<=1080 and
+        fx_item=item if main else timing_clip(item)
+        optical=mfx.effective_motion(fx_item,job.get('optical') if main else False) if self.opaque else False
+        visual_fx=mfx.has_visual(fx_item)
+        cv=(flow_backend() if not visual_fx and not job.get("_disable_dis") and int(job.get("options",{}).get("resolution",1080))<=1080 and
             flow_eligible(optical,fps,source_fps,speed,length,self.w,self.h,self.opaque) else None)
         self.motion=None
         if cv is not None:
@@ -101,13 +106,21 @@ class FrameReader:
         # opening every source video simultaneously on a low-memory laptop).
         self.native_applied=bool(native)
         self.cwd=str(acceleration.directory) if native else None
-        self.cmd0=[job['ffmpeg'],'-hide_banner','-loglevel','error','-nostdin','-threads','2','-filter_threads','2',
-             '-ss',str(start),'-t',str(length),'-i',str(Path(path).resolve()),'-map',f'0:{v["index"]}','-an']
-        self.cmd1=['-t',str(remaining+.1),'-threads','1','-pix_fmt','rgba','-f','rawvideo','pipe:1']
+        self.cmd0=[job['ffmpeg'],'-hide_banner','-loglevel','error','-nostdin','-threads','2','-filter_threads','2','-filter_complex_threads','1',
+             '-ss',str(start),'-t',str(length),'-i',str(Path(path).resolve())]
+        self.cmd1=['-an','-t',str(remaining+.1),'-threads','1','-pix_fmt','rgba','-f','rawvideo','pipe:1']
         self.plain_chain=base+tail
+        self.fx_clip=fx_item if visual_fx else None
+        self.fx_previous=None
+        self.input_label=f'[0:{v["index"]}]'
+        self.fx_offset=max(0.,(t-item['start'])/1000)
+        if visual_fx and previous is not None and mfx.transition(item)!='none' and self.fx_offset<mfx.duration_seconds(item):
+            pp,pi,po=resolved_clip(previous,strict=True)
+            if media_kind(previous)=='image':self.cmd0+=['-threads','1','-i',str(Path(pp).resolve())]
+            else:self.cmd0+=['-threads','1','-ss',str(max(pi,po-45)/1000),'-t','0.12','-i',str(Path(pp).resolve())]
+            self.fx_previous='[1:V:0]'
         used=base+(","+native if native else "")+tail
-        self.proc=spawn(self.cmd0+['-vf',used]+self.cmd1,stdout=subprocess.PIPE,
-                        cwd=self.cwd)
+        self.proc=spawn(self.decoder_command(used),stdout=subprocess.PIPE,cwd=self.cwd)
         self.last=None;self.last_bytes=None;self.done=False
         if cv is not None:
             try:
@@ -116,6 +129,14 @@ class FrameReader:
             except Exception as exc:
                 kill(self.proc)
                 raise FlowError(str(exc)) from exc
+
+    def decoder_command(self,chain):
+        if self.fx_clip is None:
+            return self.cmd0+['-map',self.input_label[1:-1],'-vf',chain]+self.cmd1
+        graph=[f'{self.input_label}{chain}[preFX]']
+        graph.extend(mfx.visual_graph('[preFX]','[outFX]',self.fx_clip,self.fx_previous,
+                                      self.fx_offset,prefix='seqfx',preserve_alpha=not self.opaque))
+        return self.cmd0+['-filter_complex',';'.join(graph),'-map','[outFX]']+self.cmd1
 
     def _read_motion_source(self):
         size=self.w*self.h*4
@@ -142,7 +163,7 @@ class FrameReader:
                 # with the exact, tiled CPU path; never lose the adjustments.
                 print("Native adjustment unavailable; using CPU adjustment renderer",file=sys.stderr,flush=True)
                 self.native_applied=False
-                self.proc=spawn(self.cmd0+['-vf',self.plain_chain]+self.cmd1,
+                self.proc=spawn(self.decoder_command(self.plain_chain),
                                 stdout=subprocess.PIPE)
                 data=read_exact(self.proc.stdout,size)
                 if len(data)!=size:
@@ -256,14 +277,14 @@ def _uses_dis(job, main, options):
     if flow_backend() is None:return False
     from fractions import Fraction
     for c in main:
-        if media_kind(c)!="video":continue
+        if media_kind(c)!="video" or mfx.has_visual(c):continue
         path,mi,mo=resolved_clip(c,strict=True)
         try:
             v=next(v for v in probe(path,job["ffprobe"]) if v["codec_type"]=="video" and not v.get("disposition",{}).get("attached_pic"))
             pix=str(v.get("pix_fmt",""))
             opaque=bool(pix) and not any(x in pix for x in ("rgba","bgra","argb","abgr","yuva","gbrap","pal","ya8","ya16","ayuv"))
             sf=float(Fraction(v.get("avg_frame_rate","0/1")))
-            if flow_eligible(job["optical"],options["fps"],sf,clip_speed(c),(mo-mi)/1000,int(v["width"]),int(v["height"]),opaque):
+            if flow_eligible(mfx.effective_motion(c,job.get("optical")),options["fps"],sf,clip_speed(c),(mo-mi)/1000,int(v["width"]),int(v["height"]),opaque):
                 return True
         except (ValueError,ZeroDivisionError,StopIteration,KeyError,subprocess.SubprocessError):
             continue
@@ -314,7 +335,7 @@ def _native_batches(job,output,folder,options,encoder,main,plan,sparse):
         opts={**options,"format":"mp4"}
         cmd=build_command(subset,file,job["ffmpeg"],job["ffprobe"],job.get("optical"),opts,
                     encoder=encoder,native_grades=local_grades,native_transforms=local_transforms,
-                    video_only=True,graphics_manifest=manifest,duration_override_ms=length)
+                    video_only=True,graphics_manifest=manifest,duration_override_ms=length,previous_clip_context=main[i-1] if i else None)
         code=_forward_batch_progress(cmd,folder,offset*1000,length*1000)
         if code!=0:return code
         if not file.is_file() or not file.stat().st_size:return 1
@@ -377,7 +398,9 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
     # Large projects use one active video decoder at all resolutions.
     # Opening dozens of 1440p decoder/filter contexts causes RAM pressure.
     dis=_uses_dis(job,main,options)
-    if job.get("optical") and fps==60:
+    if any(mfx.preview_motion(c) for c in main):
+        print("EXPORT_MOTION=Per-clip slow-motion interpolation (native normal-speed frames)",flush=True)
+    elif job.get("optical") and fps==60:
         print("EXPORT_MOTION="+("DIS low-memory optical flow" if dis else "FFmpeg optical flow / native 60 fps"),flush=True)
     composite=(needs_composite(project) or not aligned or len(main)>4 or dis)
     visual=[(k,i) for k,i in layers(project) if k in ('text','overlay')]
@@ -520,7 +543,7 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
                     if uid not in active:readers.pop(uid).close()
                 image_renderer.update(project,t,active=overlays,order=order)
                 text_renderer.update(project,t,active=texts,order=order)
-                caption_renderer.update(project,t,active=texts)
+                caption_renderer.update(project,t,active=texts,order=order)
                 sig=(tuple(i['id'] for i in texts),tuple(i['id'] for i in overlays),signature(surface.scene_obj))
                 if sig!=last_sig:
                     graphics.fill(Qt.GlobalColor.transparent)
@@ -571,7 +594,7 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
                                 except CacheReadError:
                                     main_reader=None
                             if main_reader is None:
-                                main_reader=FrameReader(job,c,t,fps,(W,H),main=True,acceleration=acceleration)
+                                main_reader=FrameReader(job,c,t,fps,(W,H),main=True,acceleration=acceleration,previous=main[main_idx-1] if main_idx else None)
                 im=None;settings={};opaque=False
                 if main_idx<len(main):
                     c=main[main_idx]
@@ -587,7 +610,7 @@ def _render_video(job,output,folder,encoder=None,allow_native=True):
                             cache_hits=max(0,cache_hits-1)
                             print(f"EXPORT_CACHE={cache_hits}/{total_adjusted}",flush=True)
                             print("Adjustment cache unreadable; rendering from original",file=sys.stderr,flush=True)
-                            main_reader=FrameReader(job,c,reader_first_t,fps,(W,H),main=True,acceleration=acceleration)
+                            main_reader=FrameReader(job,c,reader_first_t,fps,(W,H),main=True,acceleration=acceleration,previous=main[main_idx-1] if main_idx else None)
                             adjuster.reset(render_seed(c))
                             for n in range(used):
                                 skipped=main_reader.next_image()

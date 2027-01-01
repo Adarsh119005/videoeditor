@@ -63,9 +63,9 @@ class ImageFrame:
 
 
 class MappedFrame:
-    """Fallback for decoders that require conversion on the Qt GUI thread."""
+    """Snapshot a decoder frame on the GUI thread, then own its pixels."""
     def __init__(self, frame):
-        self._image = frame.toImage()
+        self._image = frame.toImage().copy()
         if self._image.isNull():
             raise FrameReadError("Decoder did not provide readable pixels")
         self._rotation = frame.rotation() if hasattr(frame, "rotation") else 0

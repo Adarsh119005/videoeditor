@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
+from time import monotonic
 import numpy as np
 
 from PySide6.QtCore import QObject, Signal, Qt, QPointF, QRectF, QProcess, QTimer
@@ -19,18 +20,26 @@ from core.background import is_image, is_supported, source_range, result_state
 
 
 MODELS = [
-    ("Anime / illustration", "isnet-anime"),
+    ("ISNet Anime • recommended", "isnet-anime"),
     ("General (U2Net)", "u2net"),
     ("People", "u2net_human_seg"),
     ("Fast / lightweight", "u2netp"),
     ("Detailed (ISNet)", "isnet-general-use"),
 ]
 QUALITY_MODES = [
-    ("Fast (recommended)", "turbo"),
+    ("Anime Accurate • recommended", "accurate"),
+    ("Fast • motion tracking", "turbo"),
     ("Balanced", "clean"),
-    ("Full subjects (very slow)", "recover"),
+    ("Full subjects • extra AI views (slowest)", "recover"),
     ("Soft matte", "soft"),
 ]
+
+
+def format_time(seconds):
+    seconds=max(0,int(seconds))
+    hours,remainder=divmod(seconds,3600)
+    minutes,seconds=divmod(remainder,60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
 def rgba_array(image):
@@ -229,7 +238,7 @@ class BrushCanvas(QWidget):
 class BrushDialog(QDialog):
     def __init__(self,path,video,parent=None,worker_python=None,job_folder=None,
                  model="isnet-anime",sensitivity=60,feather=1,seed_path=None,
-                 mask_quality="recover",auto_review=False):
+                 mask_quality="accurate",auto_review=False):
         super().__init__(parent)
         self.setWindowTitle("Review Auto Remove" if auto_review else "Custom BG Remove")
         self.resize(820,650)
@@ -314,6 +323,17 @@ class BrushDialog(QDialog):
         layout.addLayout(row)
         self.status=QLabel("Draw directly, or start with AI Select Subject and correct it using the brushes.")
         self.status.setWordWrap(True);layout.addWidget(self.status)
+        self.preview_bar=QProgressBar()
+        self.preview_bar.hide()
+        layout.addWidget(self.preview_bar)
+        self.preview_elapsed=QLabel()
+        self.preview_elapsed.hide()
+        layout.addWidget(self.preview_elapsed)
+        self.preview_started=None
+        self.preview_timer=QTimer(self)
+        self.preview_timer.setInterval(1000)
+        self.preview_timer.timeout.connect(self.refresh_preview_time)
+        self.finished.connect(lambda *_:self.preview_timer.stop())
         row=QHBoxLayout();self.cancel=QPushButton("Cancel");self.cancel.clicked.connect(self.reject)
         self.apply=QPushButton("Process clip" if auto_review and video else "Apply");self.apply.clicked.connect(self.confirm)
         row.addWidget(self.cancel);row.addWidget(self.apply);layout.addLayout(row)
@@ -389,7 +409,22 @@ class BrushDialog(QDialog):
             self.view.setCurrentIndex(1)
             self.status.setText("Exact cutout preview. Apply when satisfied.")
 
+    def refresh_preview_time(self):
+        if self.preview_started is not None:
+            self.preview_elapsed.setText("Elapsed: "+format_time(monotonic()-self.preview_started))
+
     def busy(self,value):
+        if value:
+            self.preview_started=monotonic()
+            self.preview_bar.setRange(0,0)
+            self.preview_bar.show()
+            self.preview_elapsed.show()
+            self.refresh_preview_time()
+            self.preview_timer.start()
+        else:
+            self.preview_timer.stop()
+            self.refresh_preview_time()
+            self.preview_bar.hide()
         for widget in self.controls:
             widget.setEnabled(not value)
         if not value:
@@ -434,8 +469,15 @@ class BrushDialog(QDialog):
         while "\n" in self.buffer:
             line,self.buffer=self.buffer.split("\n",1)
             if line.startswith("BG "):
-                try: self.status.setText(json.loads(line[3:])["message"])
-                except (KeyError,ValueError): pass
+                try:
+                    data=json.loads(line[3:])
+                    self.status.setText(data["message"])
+                    if data.get("stage") in ("loading","inference"):
+                        self.preview_bar.setRange(0,0)
+                    else:
+                        self.preview_bar.setRange(0,100)
+                        self.preview_bar.setValue(int(data["progress"]))
+                except (KeyError,ValueError,TypeError): pass
 
     def preview_errors(self):
         self.err=(self.err+bytes(self.proc.readAllStandardError()).decode(errors="replace"))[-4000:]
@@ -483,6 +525,7 @@ class BrushDialog(QDialog):
         self.accept()
 
     def reject(self):
+        self.preview_timer.stop()
         if self.pending_action:
             self.pending_action=None
             self.proc.kill()
@@ -505,6 +548,15 @@ class BackgroundController(QObject):
         self.phase=None
         self.progress=0
         self.message=""
+        self.stage="idle"
+        self.frames=0
+        self.total_frames=0
+        self.processing_fps=None
+        self.eta_seconds=None
+        self.started_at=None
+        self.progress_timer=QTimer(self)
+        self.progress_timer.setInterval(1000)
+        self.progress_timer.timeout.connect(self.updated.emit)
         self.last_id=None
         self.last_message=""
         self.cancelled=False
@@ -531,7 +583,32 @@ class BackgroundController(QObject):
         local=root/".bg-venv"/("Scripts/python.exe" if os.name=="nt" else "bin/python")
         return str(local) if local.is_file() else sys.executable
 
-    def start(self,uid,mode,background="#000000",background_image=None,model="isnet-anime",sensitivity=60,feather=1,mask_quality="turbo",review=True):
+    def reset_progress(self,message):
+        self.progress=0
+        self.message=message
+        self.stage="loading"
+        self.frames=self.total_frames=0
+        self.processing_fps=self.eta_seconds=None
+        self.started_at=monotonic()
+        self.progress_timer.start()
+
+    def progress_details(self):
+        details=[]
+        if self.stage=="frames" and self.total_frames:
+            fraction=min(1.,self.frames/self.total_frames)
+            details.append(f"{self.frames}/{self.total_frames} frames • {fraction*100:.1f}% processed")
+        if self.started_at is not None:
+            details.append("Elapsed: "+format_time(monotonic()-self.started_at))
+        if self.stage=="frames":
+            if self.processing_fps is not None:
+                details.append(f"{self.processing_fps:.2f} frames/s")
+            if self.eta_seconds is not None:
+                details.append("Mask ETA: "+format_time(self.eta_seconds))
+            elif self.frames:
+                details.append("Calculating time remaining…")
+        return "  •  ".join(details)
+
+    def start(self,uid,mode,background="#000000",background_image=None,model="isnet-anime",sensitivity=60,feather=1,mask_quality="accurate",review=False):
         if self.busy:
             return
         item,overlay=self.find(uid)
@@ -542,7 +619,7 @@ class BackgroundController(QObject):
             QMessageBox.warning(self.editor,"Background Remover","Source file is missing.")
             return
         ffmpeg, ffprobe=shutil.which("ffmpeg"),shutil.which("ffprobe")
-        if not overlay and (not ffmpeg or not ffprobe):
+        if (not overlay or not is_image(item)) and (not ffmpeg or not ffprobe):
             QMessageBox.warning(self.editor,"Background Remover","Install FFmpeg and FFprobe and add them to PATH.")
             return
         start,end=source_range(item,overlay)
@@ -554,17 +631,18 @@ class BackgroundController(QObject):
             folder.mkdir(parents=True,exist_ok=False)
         except OSError as error:
             QMessageBox.warning(self.editor,"Background Remover",str(error));return
+        transparent_video=overlay and not is_image(item)
         self.job=dict(id=uid,source=item["path"],**{"in":start,"out":end},
                       overlay=overlay,image=is_image(item),mode=mode,
                       background=background,background_image=background_image,model=model,sensitivity=sensitivity,feather=feather,
                       mask_quality=mask_quality,review=bool(review),
-                      first_mask=str(folder/"first-mask.png"),preview_path=None if overlay else str(folder/"preview.mp4"),
+                      first_mask=str(folder/"first-mask.png"),preview_path=None if overlay and not transparent_video else str(folder/"preview.mp4"),
+                      alpha_video=transparent_video,preview_layout="rgb_alpha_sbs" if transparent_video else None,
                       ffmpeg=ffmpeg,ffprobe=ffprobe,folder=str(folder),
-                      output=str(folder/("foreground.png" if overlay else "processed.mp4")),
+                      output=str(folder/("foreground.mkv" if transparent_video else "foreground.png" if overlay else "processed.mp4")),
                       cutout=str(folder/"foreground.png"))
         self.cancelled=False
-        self.progress=0
-        self.message="Preparing…"
+        self.reset_progress("Preparing…")
         if mode=="custom" or review:
             self.phase="sample"
             self.message="Loading brush preview…"
@@ -590,13 +668,22 @@ class BackgroundController(QObject):
         self.buffer+=bytes(self.proc.readAllStandardOutput()).decode(errors="replace")
         while "\n" in self.buffer:
             line,self.buffer=self.buffer.split("\n",1)
-            if line.startswith("BG ") and self.job:
+            if line.startswith("BG ") and self.job and not self.cancelled:
                 try:
                     record=json.loads(line[3:])
-                    self.progress=max(self.progress,min(100,int(record["progress"])))
+                    self.stage=record.get("stage","done" if int(record["progress"])==100 else self.stage)
+                    # Only the full successful job may display 100%. Sampling
+                    # and first-frame review are separate, preparatory steps.
+                    if self.phase=="processing":
+                        limit=99
+                        self.progress=max(self.progress,min(limit,int(record["progress"])))
                     self.message=str(record["message"])
+                    self.frames=int(record.get("frames",self.frames))
+                    self.total_frames=int(record.get("total_frames",self.total_frames))
+                    self.processing_fps=record.get("processing_fps")
+                    self.eta_seconds=record.get("eta_seconds")
                     self.updated.emit()
-                except (ValueError,KeyError):
+                except (ValueError,KeyError,TypeError):
                     pass
 
     def errors(self):
@@ -606,6 +693,7 @@ class BackgroundController(QObject):
         if not self.busy:
             return
         self.cancelled=True
+        self.stage="cancelling"
         self.message="Cancelling…"
         self.updated.emit()
         if self.proc.state()!=QProcess.ProcessState.NotRunning:
@@ -644,6 +732,9 @@ class BackgroundController(QObject):
                 if not seed or not Path(seed).is_file() or old.get("source")!=self.job["source"] or old.get("in")!=self.job["in"]:
                     seed=None
                 self.phase="brush"
+                self.stage="review"
+                self.message="Reviewing first-frame selection…"
+                self.updated.emit()
                 dialog=BrushDialog(Path(self.job["folder"])/"sample.png",not self.job["image"],self.editor,
                                    worker_python=self.executable(),job_folder=self.job["folder"],
                                    model=self.job["model"],sensitivity=self.job["sensitivity"],
@@ -661,7 +752,8 @@ class BackgroundController(QObject):
                     self.job.update(model=dialog.model,sensitivity=dialog.sensitivity,mask_quality=dialog.mask_quality)
             except Exception as error:
                 self.finish_job("Failed: "+str(error),False);return
-            self.progress=0;self.phase="processing";self.message="Preparing removal…"
+            self.reset_progress("Preparing removal…")
+            self.phase="processing"
             self.launch(self.job);self.updated.emit();return
         job=self.job
         item,overlay=self.find(job["id"])
@@ -677,6 +769,8 @@ class BackgroundController(QObject):
                            "background_image":job.get("background_image"),
                            "model":job["model"],"sensitivity":job["sensitivity"],"feather":job["feather"],
                            "mask_quality":job["mask_quality"],"review":job["review"]}
+        if job.get("alpha_video"):
+            item["bg_removal"].update(alpha_video=True,preview_layout=job["preview_layout"])
         for key in ("first_mask","preview_path"):
             if job.get(key) and Path(job[key]).is_file():
                 item["bg_removal"][key]=job[key]
@@ -689,8 +783,13 @@ class BackgroundController(QObject):
         if not self.busy:
             return
         folder=Path(self.job["folder"])
+        self.progress_timer.stop()
+        if success and self.started_at is not None:
+            message+=" • "+format_time(monotonic()-self.started_at)
         self.last_id=self.job["id"];self.last_message=message
         self.progress=100 if success else 0
+        self.stage="done" if success else "idle"
+        self.started_at=None
         self.job=None;self.phase=None;self.message=message
         if success:
             for name in ("job.json","sample.png","brush-job.json","brush-preview.png","brush.png","refined-selection.png"):
@@ -736,10 +835,10 @@ class BackgroundPanel(QWidget):
         self.quality=QComboBox()
         for label,value in QUALITY_MODES:
             self.quality.addItem(label,value)
-        self.quality.setToolTip("Full subjects uses additional overlapping AI views to recover missed limbs or smaller characters. It takes longer.")
+        self.quality.setToolTip("Anime Accurate uses a fresh AI mask for every changed frame and retains soft edges. Full subjects adds overlapping AI views and is much slower.")
         layout.addWidget(self.quality)
         self.review=QCheckBox("Review before processing")
-        self.review.setChecked(True)
+        self.review.setChecked(False)
         self.review.setToolTip("Check a first-frame cutout and correct missing parts before processing the video.")
         layout.addWidget(self.review)
         row=QHBoxLayout();row.addWidget(QLabel("Sensitivity"))
@@ -765,6 +864,10 @@ class BackgroundPanel(QWidget):
         self.bar=QProgressBar()
         self.bar.setRange(0,100);self.bar.setValue(0)
         layout.addWidget(self.bar)
+        self.progress_detail=QLabel()
+        self.progress_detail.setWordWrap(True)
+        self.progress_detail.hide()
+        layout.addWidget(self.progress_detail)
         row=QHBoxLayout()
         self.cancel=QPushButton("Cancel");self.cancel.clicked.connect(controller.cancel)
         self.reset=QPushButton("Reset BG Remove");self.reset.clicked.connect(lambda:controller.reset(self.uid))
@@ -774,7 +877,7 @@ class BackgroundPanel(QWidget):
 
     def model_changed(self,*_):
         anime=self.model.currentData()=="isnet-anime"
-        self.quality.setCurrentIndex(self.quality.findData("turbo"))
+        self.quality.setCurrentIndex(self.quality.findData("accurate" if anime else "turbo"))
         self.sensitivity.setValue(60 if anime else 50)
 
     def select(self,item,overlay=False):
@@ -784,11 +887,11 @@ class BackgroundPanel(QWidget):
             self.bg=bg.get("background","#000000")
             self.bg_image=bg.get("background_image")
             self.model.setCurrentIndex(max(0,self.model.findData(bg.get("model","isnet-anime"))))
-            # V2 metadata has no mask_quality. Default the new anime workflow
-            # for old clips only when their original model is anime.
+            # Existing clip settings are preserved; new anime clips default
+            # to the accurate one-click workflow, not fast interpolation.
             anime=self.model.currentData()=="isnet-anime"
-            self.quality.setCurrentIndex(max(0,self.quality.findData(bg.get("mask_quality","turbo"))))
-            self.review.setChecked(bool(bg.get("review",True)))
+            self.quality.setCurrentIndex(max(0,self.quality.findData(bg.get("mask_quality","accurate" if anime else "turbo"))))
+            self.review.setChecked(bool(bg.get("review",False)))
             self.sensitivity.setValue(int(bg.get("sensitivity",60 if anime else 50)))
             self.feather.setValue(int(bg.get("feather",1)))
         self.uid=uid;self.overlay=overlay
@@ -824,13 +927,24 @@ class BackgroundPanel(QWidget):
         for widget in (self.bg_label,self.color,self.image):
             widget.setVisible(not overlay)
         self.bg_label.setText("Replacement: "+(Path(self.bg_image).name if self.bg_image else self.bg))
+        self.auto.setToolTip("Remove the background and preserve transparency." if overlay else "Remove the background and replace it.")
         self.bar.setVisible(own or result_state(item,overlay)=="ready")
+        self.progress_detail.setVisible(own)
         if own:
-            self.bar.setValue(c.progress);self.status.setText(c.message)
+            if c.phase!="processing" or c.stage in ("loading","inference"):
+                self.bar.setRange(0,0)
+            else:
+                self.bar.setRange(0,100)
+                self.bar.setValue(c.progress)
+            self.status.setText(c.message)
+            self.progress_detail.setText(c.progress_details())
         elif running:
+            self.bar.setRange(0,100)
+            self.bar.setValue(100 if result_state(item,overlay)=="ready" else 0)
             self.status.setText("Processing another clip…")
         else:
             state=result_state(item,overlay)
+            self.bar.setRange(0,100)
             self.bar.setValue(100 if state=="ready" else 0)
             if state in ("stale","missing"):
                 self.status.setText("Cache missing or clip extended. Reapply or reset.")

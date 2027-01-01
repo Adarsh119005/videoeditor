@@ -24,8 +24,21 @@ from core.bg_matte import (stroke_labels, exact_matte, clean_matte, apply_alpha,
 RESAMPLE = Image.Resampling
 
 
-def report(percent, message):
-    print("BG " + json.dumps({"progress": int(percent), "message": message}), flush=True)
+def report(percent, message, **details):
+    print("BG " + json.dumps({"progress": int(percent), "message": message, **details}), flush=True)
+
+
+def accurate_matte(raw, sensitivity=60, feather=1):
+    """Preserve confident thin outlines and soft edges, without deleting small parts.
+    A narrow confidence ramp keeps solid foreground opaque and weak haze clear.
+    """
+    threshold=float(np.clip(128+(50-float(sensitivity))*1.8,64,192))
+    alpha=np.clip((np.asarray(raw,dtype=np.float32)-(threshold-34))*255/68,0,255)
+    matte=Image.fromarray(np.rint(alpha).astype(np.uint8),"L")
+    if feather>0:
+        matte=matte.filter(ImageFilter.GaussianBlur(min(5,float(feather))*.55))
+    return np.asarray(matte).copy()
+
 
 
 def fit(w, h, long_edge=1280, short_edge=720):
@@ -34,7 +47,7 @@ def fit(w, h, long_edge=1280, short_edge=720):
     return max(2, int(w*scale)//2*2), max(2, int(h*scale)//2*2)
 
 
-def probe(path, ffprobe):
+def probe(path, ffprobe, max_fps=30.):
     info = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_streams", "-of", "json", path]))
     v = next(s for s in info["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic"))
     w,h = int(v["width"]), int(v["height"])
@@ -45,7 +58,7 @@ def probe(path, ffprobe):
         fps = float(Fraction(v.get("avg_frame_rate", "30/1")))
     except (ValueError, ZeroDivisionError):
         fps = 30.
-    return *fit(w,h), max(1., min(30., fps or 30.))
+    return *fit(w,h), max(1., min(max_fps, fps or 30.))
 
 
 def load_image(path):
@@ -164,11 +177,11 @@ class AutoMask:
         model=job.get("model","isnet-anime")
         if model not in MODELS:
             raise ValueError("Unknown AI model: "+str(model))
-        report(1, "Loading "+model+" model (first use may download it)…")
+        report(0, "Loading "+model+" model (first use may download it)…", stage="loading")
         try:
             from rembg import new_session, remove
         except ImportError as e:
-            raise RuntimeError("AI removal needs rembg[cpu]. Install requirements-bg.txt into .bg-venv; see README.txt.") from e
+            raise RuntimeError("AI removal needs rembg[cpu]. Install with python -m pip install \"rembg[cpu]\" in your editor environment.") from e
         self.remove=remove
         try:
             self.session=new_session(model,providers=["CPUExecutionProvider"])
@@ -176,7 +189,7 @@ class AutoMask:
             raise RuntimeError("Could not load "+model+". Check model download, CPU package and free RAM; try Fast (U2NetP). "+str(e)) from e
         self.sensitivity=job.get("sensitivity",60 if model=="isnet-anime" else 50)
         self.feather=job.get("feather",1)
-        self.quality=job.get("mask_quality","recover" if model=="isnet-anime" else "clean")
+        self.quality=job.get("mask_quality","accurate" if model=="isnet-anime" else "clean")
         self.is_image=bool(job.get("image",False))
         self.temporal=TemporalMatte() if not self.is_image and job.get("stabilize",True) else None
         self.first=True
@@ -185,6 +198,10 @@ class AutoMask:
         self.stride={"turbo":4,"clean":2,"soft":2}.get(self.quality,1)
         self.cv=cv_module()
         self.key_gray=self.key_mask=None
+        # Accurate mode never assumes a near-identical grayscale frame has the
+        # same subject. Only exactly identical RGB pixels may reuse a mask.
+        self.exact_reuse=self.quality in ("accurate","recover")
+        self.key_rgb=None
         self.age=0
         self.reference=self.load_mask(job.get("review_seed"))
         self.approved=self.load_mask(job.get("initial_mask"))
@@ -233,8 +250,11 @@ class AutoMask:
 
     def mask(self, rgb):
         gray=None if self.is_image else self.small(rgb)
-        if not self.first:
-            fast=self.reuse(gray)
+        if not self.first and not self.is_image:
+            if self.exact_reuse:
+                fast=self.key_mask.copy() if self.key_rgb is not None and np.array_equal(rgb,self.key_rgb) else None
+            else:
+                fast=self.reuse(gray)
             if fast is not None:
                 return self.tracker.apply(rgb,fast) if self.tracker is not None else fast
         im=Image.fromarray(rgb,"RGB")
@@ -243,26 +263,34 @@ class AutoMask:
             # first processed image/frame matches what the user approved.
             mask=np.asarray(self.reference.resize(im.size,RESAMPLE.BILINEAR)).copy()
         else:
-            if self.first:
-                report(2,"Checking complete frame…")
+            if self.first and self.is_image:
+                report(0,"Checking complete frame…", stage="inference")
             raw=self.predict(im)
             if self.quality=="recover":
                 tiles=[]
                 for index,box in enumerate(recovery_windows(im.size),1):
-                    if self.first:
-                        report(2+index,"Recovering smaller subjects and missing parts • view "+str(index)+"/2")
+                    if self.first and self.is_image:
+                        report(0,"Recovering smaller subjects and missing parts • view "+str(index)+"/2",stage="inference")
                     tiles.append((box,self.predict(im.crop(box))))
                 raw=merge_recovery(raw,tiles,self.sensitivity)
-            mask=(clean_matte(raw,self.sensitivity,self.feather) if self.quality=="soft" else
-                  opaque_matte(raw,self.sensitivity,self.feather))
-        if self.first and mask.max()<12 and not self.reviewed:
-            raise RuntimeError("AI found no foreground in the first frame. Try another model or Custom BG Remove.")
+            if self.quality=="accurate":
+                mask=accurate_matte(raw,self.sensitivity,self.feather)
+            elif self.quality=="soft":
+                mask=clean_matte(raw,self.sensitivity,self.feather)
+            else:
+                mask=opaque_matte(raw,self.sensitivity,self.feather)
+        # An empty frame at the start of a video can be legitimate: the
+        # character may enter later. Do not reject the entire clip for it.
+        if self.first and self.is_image and mask.max()<12 and not self.reviewed:
+            raise RuntimeError("AI found no foreground in the image. Try another model or Custom BG Remove.")
         if self.temporal:
             mask=self.temporal.smooth(rgb,mask)
             if self.quality!="soft":
                 # Avoid gray remnants introduced by motion blending.
                 mask=np.where(mask<20,0,np.where(mask>235,255,mask)).astype(np.uint8)
         self.key_gray,self.key_mask,self.age=gray,mask.copy(),0
+        if self.exact_reuse and not self.is_image:
+            self.key_rgb=rgb.copy()
         if self.first and self.reviewed:
             base=mask.copy()
             if self.approved is not None:
@@ -455,14 +483,15 @@ def read_exact(stream, n):
 
 
 def video(job, masker):
-    w,h,fps=probe(job["source"],job["ffprobe"])
+    transparent=bool(job.get("overlay"))
+    w,h,fps=probe(job["source"],job["ffprobe"],max_fps=60.)
     start=job["in"]/1000
     duration=(job["out"]-job["in"])/1000
     total=max(1,math.ceil(duration*fps))
     fps_s=f"{fps:.6f}"
     ff=job["ffmpeg"]
     out=job["output"]
-    background=backdrop(job,(w,h))
+    background=None if transparent else backdrop(job,(w,h))
     decode=[ff,"-hide_banner","-loglevel","error","-threads","2","-ss",str(start),"-t",str(duration),
             "-i",job["source"],"-map","0:v:0","-an","-vf",f"scale={w}:{h},fps={fps_s},setsar=1",
             "-threads","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]
@@ -471,8 +500,19 @@ def video(job, masker):
             "-i",job["source"],"-map","0:v:0","-map","1:a?","-c:v","libx264","-preset","ultrafast",
             "-crf","18","-threads","2","-pix_fmt","yuv420p","-g",str(max(1,round(fps))),"-bf","0","-c:a","aac","-b:a","192k",
             "-t",str(duration),"-movflags","+faststart",out]
+    if transparent:
+        # RGBA input and lossless BGRA output keep the original soft matte.
+        # Audio remains attached to the original overlay item, not the cache.
+        encode=[ff,"-hide_banner","-loglevel","error","-y","-f","rawvideo","-pixel_format","rgba",
+                "-video_size",f"{w}x{h}","-framerate",fps_s,"-i","pipe:0",
+                "-an","-c:v","ffv1","-level","3","-g","1","-pix_fmt","bgra",
+                "-threads","2","-t",str(duration),out]
     decoder=encoder=None
     frames=0; last=None
+    start_processing=monotonic()
+    last_report=start_processing
+    found_subject=False
+    report(0,f"Removing background • 0/{total} frames",stage="frames",frames=0,total_frames=total)
     try:
         decoder=subprocess.Popen(decode,stdout=subprocess.PIPE)
         encoder=subprocess.Popen(encode,stdin=subprocess.PIPE)
@@ -482,22 +522,32 @@ def video(job, masker):
                 break
             source=Image.frombytes("RGB",(w,h),bytes(raw))
             mask=masker.mask(np.asarray(source))
+            found_subject=found_subject or bool(mask.max()>=12)
             if frames==0 and job.get("first_mask"):
                 Image.fromarray(mask,"L").save(job["first_mask"])
             fg=apply_alpha(source,mask)
-            last=composite(fg,background).tobytes()
+            last=fg.tobytes() if transparent else composite(fg,background).tobytes()
             encoder.stdin.write(last)
             frames+=1
-            if frames==1 or frames%max(1,round(fps/4))==0 or frames>=total:
-                report(min(98,2+96*frames/total),f"Removing background • {frames}/{total} frames")
+            now=monotonic()
+            if frames==1 or now-last_report>=.35 or frames>=total:
+                elapsed=max(.001,now-start_processing)
+                rate=frames/elapsed
+                remaining=max(0,total-frames)
+                report(min(98,98*frames/total),f"Removing background • {frames}/{max(total,frames)} frames",
+                       stage="frames",frames=frames,total_frames=max(total,frames),
+                       processing_fps=round(rate,2),eta_seconds=round(remaining/rate) if frames>=3 else None)
+                last_report=now
         if decoder.wait()!=0 or not frames:
             raise RuntimeError("Could not decode selected clip.")
+        if isinstance(masker,AutoMask) and not found_subject and not masker.reviewed:
+            raise RuntimeError("AI did not find foreground in this clip. Try Custom BG Remove or a different model.")
         # CFR rounding may give a short last frame. Keep timeline duration intact.
         while frames<total and last:
             encoder.stdin.write(last)
             frames+=1
         encoder.stdin.close()
-        report(99,"Finishing video…")
+        report(99,"Finishing video…",stage="finalizing",frames=frames,total_frames=frames)
         if encoder.wait()!=0:
             raise RuntimeError("Could not encode processed clip.")
     finally:
@@ -509,7 +559,7 @@ def video(job, masker):
 
 def still(job, masker):
     original=load_image(job["source"])
-    report(30,"Removing image background…")
+    report(0,"Removing image background…",stage="inference")
     mask=masker.mask(np.asarray(original.convert("RGB")))
     if job.get("first_mask"):
         Image.fromarray(mask,"L").save(job["first_mask"])
@@ -521,7 +571,7 @@ def still(job, masker):
     # Keep a true transparent PNG for the cutout. The main track uses a
     # compatible H.264 still-video cache with the selected replacement bg.
     fg.save(job["cutout"])
-    report(75,"Preparing still clip…")
+    report(98,"Preparing still clip…",stage="finalizing")
     w,h=fit(*fg.size)
     fg=fg.resize((w,h),RESAMPLE.LANCZOS)
     flattened=composite(fg,backdrop(job,(w,h)))
@@ -537,12 +587,26 @@ def still(job, masker):
 
 
 def generate_proxy(job):
-    if job.get("overlay") or not job.get("preview_path"):
+    if not job.get("preview_path") or (job.get("overlay") and job.get("image")):
         return
-    report(99,"Preparing smooth playback preview…")
+    report(99,"Preparing smooth playback preview…",stage="finalizing")
     ff=job["ffmpeg"]
-    w,h,fps=probe(job["output"],job["ffprobe"])
+    transparent=bool(job.get("overlay") and not job.get("image"))
+    w,h,fps=probe(job["output"],job["ffprobe"],max_fps=60.)
     w,h=fit(w,h,640,360)
+    if transparent:
+        # Qt's ordinary H.264 decoder is reliable even on old Intel GPUs.
+        # Pack the RGB and the alpha plane next to each other, then unpack
+        # the pixels into a transparent QImage in the overlay preview.
+        graph=(f"[0:v]split[c][a];[c]scale={w}:{h}:flags=bilinear,format=yuv420p[c1];"
+               f"[a]alphaextract,scale={w}:{h}:flags=bilinear,format=yuv420p[a1];"
+               "[c1][a1]hstack=inputs=2,setsar=1[v]")
+        cmd=[ff,"-hide_banner","-loglevel","error","-y","-threads","2","-filter_complex_threads","1",
+             "-i",job["output"],"-filter_complex",graph,"-map","[v]","-an",
+             "-c:v","libx264","-preset","ultrafast","-crf","16","-pix_fmt","yuv420p",
+             "-g",str(max(1,round(fps/2))),"-bf","0","-threads","2","-movflags","+faststart",job["preview_path"]]
+        subprocess.run(cmd,check=True)
+        return
     # Frequent IDR frames and no B-frames make seeks and clip switches cheap.
     # The full processed video remains the export source.
     cmd=[ff,"-hide_banner","-loglevel","error","-y","-threads","2","-i",job["output"],

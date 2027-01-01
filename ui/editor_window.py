@@ -7,7 +7,7 @@ from time import monotonic
 from uuid import uuid4
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QTextEdit, QPlainTextEdit
-from core.tracks import ensure_tracks, find_free_track, text_edit_bounds
+from core.tracks import ensure_tracks, find_free_track, text_edit_bounds, move_main_to_overlay, place_visual_item, resolve_audio_collisions
 import json
 from pathlib import Path
 from PySide6.QtCore import Qt,Signal,QTimer,QUrl,QSize
@@ -24,7 +24,9 @@ from widgets.audio_inspector import AudioInspector
 from engine.playback import Playback
 from engine.proxy import PROFILE_LABEL
 from widgets.timeline import Timeline
-from widgets.inspector import Inspector
+from widgets.inspector import Inspector, FxPanel, BeatWorker
+from core.edit_tools import source_range, read_draft, merge_presets, load_presets, save_presets
+from core import manual_fx as mfx
 from core.keyframes import (
     add_keyframe,
     remove_keyframe,
@@ -121,6 +123,7 @@ class EditorWindow(QMainWindow):
         ]
 
         self.caption_worker = None
+        self.beat_worker = None
         self.caption_options = {}
         self.image_overlays = [
             ImageOverlay(self.engine.a.widget),
@@ -141,6 +144,7 @@ class EditorWindow(QMainWindow):
         vertical=QSplitter(Qt.Vertical);main.addWidget(vertical,1);top=QSplitter(Qt.Horizontal);vertical.addWidget(top)
         media=QWidget();media.setObjectName("editorPanel");ml=QVBoxLayout(media);ml.addWidget(QLabel('MEDIA'))
         imp=QPushButton('＋ Import Media');imp.clicked.connect(self.import_media);ml.addWidget(imp)
+        draft=QPushButton("Import edit draft / presets");draft.clicked.connect(self.import_edit_draft);ml.addWidget(draft)
         self.library=MediaList();self.library.setDragEnabled(True);ml.addWidget(self.library,1)
         self.library.setContextMenuPolicy(Qt.CustomContextMenu)
         self.library.customContextMenuRequested.connect(self.media_menu)
@@ -155,6 +159,15 @@ class EditorWindow(QMainWindow):
             self.text_panel,
             "Text"
         )
+        self.effects_panel=FxPanel("effect")
+        self.transitions_panel=FxPanel("transition")
+        for panel,title in ((self.effects_panel,"Effects"),(self.transitions_panel,"Transitions")):
+            panel.set_presets(merge_presets(load_presets(),self.project.get("fx_presets",[])))
+            self.left_tabs.addTab(panel,title)
+        self.effects_panel.applyRequested.connect(lambda k,v,d:self.apply_fx_card("effect",k,v,d))
+        self.transitions_panel.applyRequested.connect(lambda k,v,d:self.apply_fx_card("transition",k,v,d))
+        self.left_tabs.setUsesScrollButtons(True)
+        self.left_tabs.currentChanged.connect(self.sync_fx_panels)
         self.caption_panel = CaptionPanel()
         caption_scroll = QScrollArea()
 
@@ -312,6 +325,7 @@ class EditorWindow(QMainWindow):
              if track.get("type")=="audio" and any(x is item for x in track.get("items",[]))),None)
         self.right_stack.addWidget(self.audio_inspector)
         self.audio_inspector.changed.connect(self.text_changed)
+        self.audio_inspector.speedChanged.connect(self.audio_speed_changed)
 
         self.overlay_inspector.changed.connect(
             self.text_changed
@@ -402,6 +416,18 @@ class EditorWindow(QMainWindow):
         )
 
         tools.addWidget(self.overlay_button)
+        self.auto_beats_button=QPushButton("Auto beats")
+        self.auto_beats_button.setToolTip("Detect actual beat attacks in the selected music clip")
+        self.auto_beats_button.clicked.connect(lambda:self.start_beat_scan())
+        tools.addWidget(self.auto_beats_button)
+        beat_options=QPushButton("Beat tools")
+        menu=QMenu(beat_options)
+        menu.addAction("Custom generate…",self.custom_beats)
+        menu.addAction("Add beat at playhead",lambda:self.edit_beat("add"))
+        menu.addAction("Remove nearest beat",lambda:self.edit_beat("remove"))
+        menu.addAction("Clear selected song markers",lambda:self.edit_beat("clear"))
+        menu.addAction("Cancel generation",self.cancel_beats)
+        beat_options.setMenu(menu);tools.addWidget(beat_options)
         tools.addStretch();tools.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Horizontal);zoom.setRange(10,300);zoom.setValue(60);zoom.setFixedWidth(120);tools.addWidget(zoom)
         self.timeline=Timeline(project);self.timeline.canvas.setContextMenuPolicy(Qt.CustomContextMenu);self.timeline.canvas.customContextMenuRequested.connect(self.timeline_menu);bl.addWidget(self.timeline,1);zoom.valueChanged.connect(self.timeline.set_zoom)
         self.library.set_media_cache(self.timeline.canvas.media_cache)
@@ -428,6 +454,8 @@ class EditorWindow(QMainWindow):
             self.drop_overlay
         )
         self.timeline.trackMuteRequested.connect(self.toggle_track_mute)
+        self.timeline.visualMoveRequested.connect(self.move_visual_clip)
+        self.timeline.visualTrackMoved.connect(self.reorder_visual_track)
         self.timeline.seekRequested.connect(lambda t:self.engine.seek(t,False));self.timeline.editRequested.connect(self.timeline_edit);self.timeline.mediaDropped.connect(self.drop_media)
         self.zoom_slider = zoom
         self.setup_edit_shortcuts()
@@ -599,10 +627,11 @@ class EditorWindow(QMainWindow):
         targets=self.selected_objects("video")
         if not targets:
             return
-        if group == "speed":
+        if group in ("speed","manual_fx"):
             # Recompute duration after all selected clips have been retimed.
             self.engine.pause()
             self.timeline.refresh()
+            self.engine.request_manual_previews(targets)
             self.engine.seek(min(self.engine.t,duration(self.project)),False)
             self.save()
             return
@@ -628,6 +657,174 @@ class EditorWindow(QMainWindow):
         # Repaint the timeline only when keyframe markers or geometry changed.
         if group!="adjustments" or keyframe_changed or key=="reset":
             self.timeline.canvas.update()
+
+    def sync_fx_panels(self,*_):
+        if not hasattr(self,"timeline") or not hasattr(self,"effects_panel"):return
+        targets=self.selected_objects("video")
+        self.effects_panel.sync_selection(targets)
+        self.transitions_panel.sync_selection(targets)
+
+    def apply_fx_card(self,category,kind,strength,ms):
+        selected={c["id"] for c in self.selected_objects("video") if media_kind(c)=="video"}
+        panel=self.effects_panel if category=="effect" else self.transitions_panel
+        clips=self.project["clips"]
+        targets=[(i,c) for i,c in enumerate(clips) if c["id"] in selected and (category=="effect" or i>0)]
+        if not targets:
+            panel.status.setText("Select a main-track video clip." if category=="effect" else "Select the VIDEO clip immediately after a cut (not the first clip).")
+            return
+        if category=="effect":
+            changes={"clip_effect":kind,"effect_strength":int(strength)}
+        else:
+            changes={"incoming_transition":kind,"transition_strength":int(strength),"transition_ms":int(ms)}
+        changed=any(any(c.get(k)!=v for k,v in changes.items()) for _,c in targets)
+        if changed:
+            self.checkpoint()
+            for _,c in targets:c.update(changes)
+        self.engine.pause()
+        # A cached unprocessed adjustment file must not mask the new effect.
+        self.engine.invalidate_timeline()
+        self.timeline.canvas.update()
+        self.engine.request_manual_previews([c for _,c in targets])
+        index,clip=next(((i,c) for i,c in targets if c["id"]==self.timeline.canvas.selection),targets[0])
+        start=self.engine.clip_start(index);length=clip_duration(clip)
+        # For a transition show the actual dissolve, not a frame long after it.
+        if category=="transition":local=round(mfx.duration_seconds(clip)*500) if kind!="none" else 0
+        else:local=80 if kind!="none" else 0
+        self.engine.seek(start+min(max(0,length-1),local),False)
+        self.timeline.ensureVisible(int(self.timeline.canvas.x(start)),0,35,0)
+        if hasattr(self,"render_cache"):self.render_cache.note_activity()
+        panel.status.setText(("Removed" if kind=="none" else "Applied")+" to "+str(len(targets))+" clip(s). Preview prepares in background; export uses the effect.")
+        self.sync_fx_panels();self.refresh_preview_status();self.save()
+
+    def _beat_song(self):
+        selected=self.selected_objects("audio")
+        candidates=selected or [i for tr in self.project.get("tracks",[]) if tr.get("type")=="audio" for i in tr.get("items",[])]
+        if not candidates:
+            QMessageBox.information(self,"Beat markers","Add a song to an audio track first.")
+            return None
+        if len(candidates)==1:return candidates[0]
+        labels=[f"{n+1}. {c.get('name','Audio')} @ {c['start']/1000:.2f}s" for n,c in enumerate(candidates)]
+        name,ok=QInputDialog.getItem(self,"Select music","Generate beats for:",labels,0,False)
+        return candidates[labels.index(name)] if ok else None
+
+    def custom_beats(self):
+        from PySide6.QtWidgets import QDialog,QFormLayout,QDialogButtonBox,QSpinBox
+        dialog=QDialog(self);dialog.setWindowTitle("Custom beat generation")
+        layout=QFormLayout(dialog)
+        density=QSpinBox();density.setRange(1,8);density.setValue(1);density.setPrefix("Every ");density.setSuffix(" beat(s)")
+        gap=QSpinBox();gap.setRange(100,2000);gap.setValue(120);gap.setSuffix(" ms");gap.setSingleStep(25)
+        layout.addRow("Marker spacing",density);layout.addRow("Minimum source-time gap",gap)
+        note=QLabel("Uses actual audio attacks. Higher spacing removes extra markers, without inventing beats.")
+        note.setWordWrap(True);layout.addRow(note)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addRow(buttons)
+        if dialog.exec()==QDialog.DialogCode.Accepted:self.start_beat_scan(density.value(),gap.value())
+
+    def start_beat_scan(self,every=1,gap=100):
+        if self.beat_worker is not None:return
+        item=self._beat_song()
+        if item is None:return
+        path=item.get("path","")
+        if not Path(path).is_file():
+            QMessageBox.warning(self,"Beat markers","Music file is missing.");return
+        self.engine.pause()
+        a,b=source_range(item)
+        worker=BeatWorker(path,a,b,int(item.get("audio_track",0)),every,gap,self)
+        self.beat_worker=worker
+        self.auto_beats_button.setEnabled(False);self.auto_beats_button.setText("Beats 0%")
+        self.saved.setText("Analyzing music…")
+        # Resolve by ID and path again after the background work finishes.
+        uid=item["id"]
+        worker.progress.connect(lambda p:self.auto_beats_button.setText(f"Beats {p}%"))
+        worker.resultReady.connect(lambda result:self.finish_beat_scan(uid,path,a,b,result))
+        worker.failed.connect(lambda msg:QMessageBox.warning(self,"Beat generation failed",msg))
+        worker.finished.connect(self.beat_scan_stopped)
+        worker.start()
+
+    def finish_beat_scan(self,uid,path,a,b,result):
+        item=get_item(self.project,uid)
+        if not item or item.get("path")!=path:return
+        if not result["markers"]:
+            self.saved.setText("No clear musical attacks found");return
+        self.checkpoint()
+        # Preserve existing source markers outside this particular trimmed range.
+        item["beat_markers"]=sorted(set([m for m in item.get("beat_markers",[]) if not a<=m<b]+result["markers"]))
+        item["beat_bpm"]=result["bpm"]
+        self.timeline.canvas.update();self.save()
+        bpm=result.get("bpm")
+        self.saved.setText(f"{len(result['markers'])} beats"+(f" · ~{bpm*clip_speed(item):.1f} BPM" if bpm else ""))
+
+    def beat_scan_stopped(self):
+        worker=self.beat_worker;self.beat_worker=None
+        self.auto_beats_button.setEnabled(True);self.auto_beats_button.setText("Auto beats")
+        if worker:worker.deleteLater()
+
+    def cancel_beats(self):
+        if self.beat_worker:
+            self.beat_worker.requestInterruption();self.auto_beats_button.setText("Cancelling…")
+
+    def edit_beat(self,mode):
+        if self.beat_worker is not None:
+            QMessageBox.information(self,"Beat tools","Wait for beat generation or cancel it first.");return
+        item=self._beat_song()
+        if item is None:return
+        a,b=source_range(item);marks=list(item.get("beat_markers",[]));t=self.engine.t
+        if mode=="clear":
+            new=[m for m in marks if not a<=m<b]
+        else:
+            if not item["start"]<=t<item["start"]+item["duration"]:
+                QMessageBox.information(self,"Beat tools","Place the playhead inside the selected song.");return
+            src=a+round((t-item["start"])*clip_speed(item))
+            if mode=="add":new=sorted(set(marks+[src]))
+            else:
+                candidates=[m for m in marks if a<=m<b]
+                if not candidates:return
+                near=min(candidates,key=lambda m:abs(m-src))
+                if abs(near-src)>300*clip_speed(item):return
+                new=[m for m in marks if m!=near]
+        if new!=marks:
+            self.checkpoint();item["beat_markers"]=new;self.timeline.canvas.update();self.save()
+
+    def import_edit_draft(self):
+        if self.beat_worker is not None or self.bg_controller.busy or self.caption_worker is not None:
+            QMessageBox.information(self,"Import draft","Finish or cancel the current background task first.");return
+        filename,_=QFileDialog.getOpenFileName(self,"Open local editable draft JSON","","JSON draft (*.json)")
+        if not filename:return
+        choice,ok=QInputDialog.getItem(self,"Import mode","Import from draft:",["Timeline + compatible effect presets","Compatible effect presets only"],0,False)
+        if not ok:return
+        presets_only=choice.startswith("Compatible")
+        folder=None
+        while True:
+            try:state,warnings=read_draft(filename,folder,presets_only);break
+            except Exception as exc:
+                if str(exc).startswith("Missing media:") and not presets_only:
+                    QMessageBox.information(self,"Relink draft media",str(exc))
+                    folder=QFileDialog.getExistingDirectory(self,"Choose folder containing original media")
+                    if folder:continue
+                    return
+                QMessageBox.warning(self,"Cannot import draft",str(exc));return
+        presets=state.get("fx_presets",[])
+        if presets_only and not presets:
+            QMessageBox.information(self,"Import presets","No compatible named effects were found. Exact proprietary effect assets cannot be imported.");return
+        info=f"{len(presets)} compatible local effect/transition presets."
+        if not presets_only:info+=f"\n{len(state['clips'])} main track clips. Replaces this project's timeline (Undo available)."
+        if warnings:info+="\n\n"+ "\n".join(warnings[:12])+(f"\n… {len(warnings)-12} more unsupported items" if len(warnings)>12 else "")
+        info+="\n\nOriginal proprietary assets are not copied. Continue?"
+        if QMessageBox.question(self,"Review draft import",info)!=QMessageBox.StandardButton.Yes:return
+        self.engine.pause();self.checkpoint()
+        merged=merge_presets(self.project.get("fx_presets",[]),presets)
+        try:save_presets(presets)
+        except OSError as exc:
+            QMessageBox.warning(self,"Preset storage",f"Presets saved in this project only: {exc}")
+        if not presets_only:
+            for key in ("clips","tracks","media","resolution","aspect_ratio"):
+                if key in state:self.project[key]=state[key]
+        self.project["fx_presets"]=merged
+        self.finish_bulk_edit()
+        if not presets_only:
+            self.ratio_combo.setCurrentText(self.project.get("aspect_ratio","Original"))
+            self.engine.seek(0,False)
+        self.saved.setText(f"Imported {len(presets)} compatible FX presets")
 
     def add_text_layer(self):
 
@@ -711,6 +908,51 @@ class EditorWindow(QMainWindow):
         self.update_text_preview()
         self.timeline.ensureVisible(int(self.timeline.canvas.x(t)),0,20,10)
         self.save()
+
+    def finish_layer_move(self,ids,primary=None):
+        t=self.engine.t
+        self.engine.invalidate_timeline()
+        self.timeline.refresh()
+        self.timeline.canvas.select_ids(ids,primary)
+        self.engine.seek(min(t,duration(self.project)),False)
+        self.update_text_preview()
+        self.layer_audio.sync()
+        self.save()
+
+    def move_visual_clip(self, change):
+        uid,start,target,before=change
+        if self.caption_worker is not None or self.bg_controller.busy:return
+        item=get_item(self.project,uid)
+        clip=next((c for c in self.project["clips"] if c["id"]==uid),None)
+        if not clip and (not item or item.get("type") not in ("text","overlay")):return
+        self.engine.pause();self.checkpoint()
+        if clip:
+            item=move_main_to_overlay(self.project,uid,start,target,before)
+        else:
+            item=place_visual_item(self.project,item,start,target,before)
+        if item:
+            self.finish_layer_move({uid},uid)
+            self.saved.setText("Saved")
+        return item
+
+    def reorder_visual_track(self,change):
+        uid,target_id,before=change
+        if self.caption_worker is not None:return
+        tracks=ensure_tracks(self.project)
+        track=next((tr for tr in tracks if tr["id"]==uid and tr["type"] in ("text","overlay")),None)
+        target=next((tr for tr in tracks if tr["id"]==target_id and tr["type"] in ("text","overlay")),None)
+        if track is None or track is target:return
+        self.engine.pause();self.checkpoint()
+        tracks.remove(track)
+        tracks.insert(tracks.index(target)+int(not before) if target is not None else 0,track)
+        self.finish_layer_move(set(self.timeline.canvas.selected_ids),self.timeline.canvas.selection)
+
+    def audio_speed_changed(self):
+        items=self.selected_objects("audio")
+        if not items:return
+        self.engine.pause()
+        resolve_audio_collisions(self.project,items)
+        self.finish_layer_move({i["id"] for i in items},self.timeline.canvas.selection)
 
     def edit_layer(self, change):
 
@@ -858,6 +1100,7 @@ class EditorWindow(QMainWindow):
         )
 
         self.inspector.select_clip(clip_id,self.selected_objects("video"))
+        self.sync_fx_panels()
         self.refresh_keyframe_controls()
 
     def select_layer(self, item_id):
@@ -936,7 +1179,7 @@ class EditorWindow(QMainWindow):
         self.text_overlays[i].update(self.project, t, active=texts, order=order)
         self.image_overlays[i].update(self.project, t, active=overlays, order=order)
         self.video_overlays.update(surface,overlays,t,order)
-        self.caption_renderers[i].update(self.project, t, active=texts)
+        self.caption_renderers[i].update(self.project, t, active=texts,order=order)
 
     def change_aspect_ratio(self, ratio):
 
@@ -973,6 +1216,12 @@ class EditorWindow(QMainWindow):
         size,decoded,shown=getattr(self,"_last_preview_metrics",((0,0),0.,0.))
         if e.static_mode:
             label="Still / audio preview"
+        elif chosen and chosen.manual and chosen.state=="proxy":
+            label="60 FPS clip effect / slow-mo preview ready"
+        elif chosen and chosen.manual and chosen.state=="preparing":
+            label="Effect preview ready • pause to switch" if e._deferred_proxy else "Preparing clip effect / slow-mo • original for now"
+        elif chosen and chosen.manual and chosen.state=="failed":
+            label="Effect preview unavailable • effect retained for export"
         elif chosen and chosen.state=="proxy":
             label=f"{quality} proxy ({PROFILE_LABEL.get(quality,quality)})"
         elif chosen and chosen.state=="preparing":
@@ -1469,26 +1718,38 @@ class EditorWindow(QMainWindow):
         self.finish_bulk_edit()
 
     def timeline_menu(self, pos):
+        from widgets.timeline import TRACK_HEIGHT
         canvas = self.timeline.canvas
-        hit = next((e for e in canvas.entries() if isinstance(e[4], int) and canvas.track_y(e[3]) <= pos.y() < canvas.track_y(e[3])+46 and canvas.x(e[1]) <= pos.x() < canvas.x(e[2])), None)
-        if not hit: return
-        menu = QMenu(self)
-        extract = menu.addAction("Extract Audio")
-        if menu.exec(canvas.mapToGlobal(pos)) == extract:
-            clip, start, end, _, _ = hit
-            if self.caption_worker is not None: return
-            if clip.get('audio_extracted'): return
+        hit = next((e for e in canvas.entries() if canvas.track_y(e[3]) <= pos.y() < canvas.track_y(e[3])+TRACK_HEIGHT-6 and canvas.x(e[1]) <= pos.x() < canvas.x(e[2])), None)
+        if not hit:return
+        clip,start,end,row,ident=hit
+        menu=QMenu(self)
+        if isinstance(ident,int):
+            lift=menu.addAction("Move to overlay")
+            extract=menu.addAction("Extract Audio")
+            chosen=menu.exec(canvas.mapToGlobal(pos))
+            if chosen==lift:
+                self.move_visual_clip((clip["id"],start,None,True))
+                return
+            if chosen!=extract or self.caption_worker is not None or clip.get("audio_extracted"):return
             from engine.export_video import probe
             import shutil
             try:
-                if not any(s['codec_type']=='audio' for s in probe(clip['path'], shutil.which('ffprobe') or 'ffprobe')):
-                    raise ValueError('No audio stream found.')
+                if not any(s["codec_type"]=="audio" for s in probe(clip["path"],shutil.which("ffprobe") or "ffprobe")):
+                    raise ValueError("No audio stream found.")
             except Exception as error:
-                QMessageBox.warning(self, 'Extract Audio', str(error)); return
-            self.engine.pause(); self.checkpoint()
-            add_item(self.project, 'audio', start, end-start, path=clip['path'], name='Audio - '+clip['name'], media_type='audio', source_in=clip['in'], audio_track=clip.get('audio_track',0), speed=clip_speed(clip), audio=audio_settings(clip))
-            clip['audio_extracted'] = True
+                QMessageBox.warning(self,"Extract Audio",str(error));return
+            self.engine.pause();self.checkpoint()
+            add_item(self.project,"audio",start,end-start,path=clip["path"],name="Audio - "+clip["name"],media_type="audio",source_in=clip["in"],audio_track=clip.get("audio_track",0),speed=clip_speed(clip),audio=audio_settings(clip))
+            clip["audio_extracted"]=True
             self.finish_bulk_edit()
+        elif clip.get("type") in ("text","overlay"):
+            tracks=canvas.tracks();main_row=next(i for i,tr in enumerate(tracks) if tr["type"]=="video")
+            up=menu.addAction("Move layer up");up.setEnabled(row>0)
+            down=menu.addAction("Move layer down");down.setEnabled(row+1<main_row)
+            chosen=menu.exec(canvas.mapToGlobal(pos))
+            if chosen==up and row>0:self.move_visual_clip((clip["id"],start,tracks[row-1]["id"],True))
+            elif chosen==down and row+1<main_row:self.move_visual_clip((clip["id"],start,tracks[row+1]["id"],False))
 
     def refresh_library(self):
         self.library.set_media(self.project['media'])
@@ -1665,6 +1926,7 @@ class EditorWindow(QMainWindow):
     def finish_bulk_edit(self):
         self.engine.invalidate_timeline()
         self.refresh_library()
+        for panel in (self.effects_panel,self.transitions_panel):panel.set_presets(merge_presets(load_presets(),self.project.get("fx_presets",[])))
         self.timeline.canvas.select_ids(set())
         self.text_inspector.item = None
         self.text_inspector.items = []
@@ -1770,6 +2032,8 @@ class EditorWindow(QMainWindow):
         try:self.manager.save_project(self.project);self._last_saved=current;self.saved.setText('Saved');return True
         except Exception as e:self.saved.setText('Save failed: '+str(e));return False
     def closeEvent(self,event):
+        if self.beat_worker is not None:
+            self.cancel_beats();event.ignore();return
         if self.bg_controller.busy:
             self.bg_controller.cancel()
             event.ignore()
